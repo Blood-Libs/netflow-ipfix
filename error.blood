@@ -1,0 +1,378 @@
+/// Core error types, protocol constants, anti-DoS parser limits, and zero-copy
+/// network address primitives (`Ipv4Addr`, `Ipv6Addr`, `MacAddr`).
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// Wire protocol constants
+// ---------------------------------------------------------------------------
+
+/// NetFlow v5 wire version number.
+pub const VERSION_V5: u16 = 5u16
+/// NetFlow v7 wire version number.
+pub const VERSION_V7: u16 = 7u16
+/// NetFlow v9 wire version number (RFC 3954).
+pub const VERSION_V9: u16 = 9u16
+/// IPFIX wire version number (RFC 7011).
+pub const VERSION_IPFIX: u16 = 10u16
+
+/// NetFlow v5 fixed header length in bytes.
+pub const V5_HEADER_LEN: u64 = 24u64
+/// NetFlow v5 fixed flow record length in bytes.
+pub const V5_RECORD_LEN: u64 = 48u64
+/// Maximum flow records per NetFlow v5 packet (Cisco specification).
+pub const V5_MAX_FLOWS: u16 = 30u16
+
+/// NetFlow v7 fixed header length in bytes.
+pub const V7_HEADER_LEN: u64 = 24u64
+/// NetFlow v7 fixed flow record length in bytes.
+pub const V7_RECORD_LEN: u64 = 52u64
+/// Maximum flow records per NetFlow v7 packet (Cisco specification).
+pub const V7_MAX_FLOWS: u16 = 28u16
+
+/// NetFlow v9 fixed header length in bytes (RFC 3954 Section 5.1).
+pub const V9_HEADER_LEN: u64 = 20u64
+/// NetFlow v9 Template FlowSet ID.
+pub const V9_TEMPLATE_FLOWSET_ID: u16 = 0u16
+/// NetFlow v9 Options Template FlowSet ID.
+pub const V9_OPTIONS_TEMPLATE_FLOWSET_ID: u16 = 1u16
+
+/// IPFIX fixed message header length in bytes (RFC 7011 Section 3.1).
+pub const IPFIX_HEADER_LEN: u64 = 16u64
+/// IPFIX Template Set ID (RFC 7011 Section 3.3.2).
+pub const IPFIX_TEMPLATE_SET_ID: u16 = 2u16
+/// IPFIX Options Template Set ID (RFC 7011 Section 3.3.2).
+pub const IPFIX_OPTIONS_TEMPLATE_SET_ID: u16 = 3u16
+/// IPFIX Enterprise Information Element MSB flag (`0x8000`).
+pub const IPFIX_ENTERPRISE_BIT: u16 = 0x8000u16
+/// IPFIX Variable-Length Information Element sentinel (`0xFFFF`).
+pub const IPFIX_VARLEN_SENTINEL: u16 = 0xFFFFu16
+
+/// First valid template / data FlowSet/Set ID (`256`).
+pub const MIN_TEMPLATE_ID: u16 = 256u16
+
+/// Default maximum templates stored per cache (anti-DoS bound).
+pub const DEFAULT_MAX_TEMPLATES: u64 = 1024u64
+/// Default maximum field specifiers allowed per template.
+pub const DEFAULT_MAX_FIELDS_PER_TEMPLATE: u64 = 256u64
+/// Default maximum records decoded per FlowSet / Set.
+pub const DEFAULT_MAX_RECORDS_PER_SET: u64 = 16_384u64
+/// Default maximum FlowSets / Sets per packet.
+pub const DEFAULT_MAX_SETS_PER_PACKET: u64 = 1024u64
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+/// Errors produced while decoding or encoding NetFlow v5/v7/v9 or IPFIX packets.
+@derive(Eq, Show)
+pub enum NetflowError {
+    /// Input buffer ended before the required number of bytes could be read.
+    UnexpectedEof { offset: u64, needed: u64 }
+    /// Packet header carried a NetFlow/IPFIX version other than 5, 7, 9, or 10.
+    UnsupportedVersion { version: u16, offset: u64 }
+    /// Header invariant failed (e.g., IPFIX length < 16 or length > packet size).
+    InvalidHeader { reason: str }
+    /// Flow count is zero or exceeds the protocol maximum.
+    InvalidFlowCount { count: u16, max: u16 }
+    /// FlowSet/Set header declared length < 4 or extending past packet end.
+    InvalidSetLength { set_id: u16, length: u16, offset: u64 }
+    /// Template or Options Template record violated RFC 3954 / RFC 7011 rules.
+    InvalidTemplate { template_id: u16, reason: str }
+    /// Variable-length encoding failed (truncated 3-byte length or invalid size).
+    InvalidVarLen { offset: u64 }
+    /// Data Set referenced a template ID not present in the cache.
+    UnknownTemplate { domain_id: u32, template_id: u16 }
+    /// Anti-DoS bound exceeded during parsing or encoding.
+    LimitExceeded { what: str, limit: u64 }
+    /// Field value could not be encoded into the requested wire width.
+    EncodingError { reason: str }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-DoS ParserLimits
+// ---------------------------------------------------------------------------
+
+/// Configurable anti-DoS bounds for NetFlow v9 and IPFIX decoding.
+@derive(Copy, Eq, Show)
+pub struct ParserLimits {
+    /// Maximum cached templates per protocol cache (v9 and IPFIX separately).
+    pub max_templates: u64
+    /// Maximum fields allowed inside a single template or options template.
+    pub max_fields_per_template: u64
+    /// Maximum data records decoded from a single FlowSet/Set.
+    pub max_records_per_set: u64
+    /// Maximum FlowSets/Sets allowed in a single v9/IPFIX packet.
+    pub max_sets_per_packet: u64
+}
+
+/// Default conservative anti-DoS limits.
+@inline(always)
+pub fn ParserLimits.default() -> ParserLimits {
+    ParserLimits {
+        max_templates: DEFAULT_MAX_TEMPLATES,
+        max_fields_per_template: DEFAULT_MAX_FIELDS_PER_TEMPLATE,
+        max_records_per_set: DEFAULT_MAX_RECORDS_PER_SET,
+        max_sets_per_packet: DEFAULT_MAX_SETS_PER_PACKET,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network address value types (zero-copy, @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// IPv4 address stored as 4 network-order octets (`@derive(Copy)`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv4Addr {
+    pub a: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+}
+
+/// Construct an `Ipv4Addr` from four octets.
+@inline(always)
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr { a, b, c, d }
+}
+
+/// Zero IPv4 address (`0.0.0.0`).
+@inline(always)
+pub fn Ipv4Addr.unspecified() -> Ipv4Addr {
+    Ipv4Addr { a: 0u8, b: 0u8, c: 0u8, d: 0u8 }
+}
+
+/// Construct an `Ipv4Addr` from a 4-byte network-order array.
+@inline(always)
+pub fn Ipv4Addr.from_bytes(octets: [u8; 4]) -> Ipv4Addr {
+    Ipv4Addr { a: octets[0], b: octets[1], c: octets[2], d: octets[3] }
+}
+
+/// Construct an `Ipv4Addr` from a host-order `u32` (big-endian wire interpretation).
+@inline(always)
+pub fn Ipv4Addr.from_u32(v: u32) -> Ipv4Addr {
+    Ipv4Addr {
+        a: ((v >> 24u32) & 0xFFu32).to_u8(),
+        b: ((v >> 16u32) & 0xFFu32).to_u8(),
+        c: ((v >> 8u32) & 0xFFu32).to_u8(),
+        d: (v & 0xFFu32).to_u8(),
+    }
+}
+
+/// Load an `Ipv4Addr` directly from a byte slice at offset `at`.
+@inline(always)
+pub fn Ipv4Addr.load_at(data: [u8], at: u64) -> Ipv4Addr {
+    Ipv4Addr {
+        a: data[at],
+        b: data[at + 1u64],
+        c: data[at + 2u64],
+        d: data[at + 3u64],
+    }
+}
+
+/// Return the 4 network-order octets.
+@inline(always)
+pub fn Ipv4Addr.to_bytes(ip: Ipv4Addr) -> [u8; 4] {
+    [ip.a, ip.b, ip.c, ip.d]
+}
+
+/// Pack the IPv4 address into a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Addr.to_u32(ip: Ipv4Addr) -> u32 {
+    (ip.a.to_u32() << 24u32)
+        | (ip.b.to_u32() << 16u32)
+        | (ip.c.to_u32() << 8u32)
+        | ip.d.to_u32()
+}
+
+/// Push the 4 network-order octets into a `std.bytes.Bytes` buffer.
+@inline(always)
+pub fn Ipv4Addr.write_into(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    out.push_byte(ip.a)
+    out.push_byte(ip.b)
+    out.push_byte(ip.c)
+    out.push_byte(ip.d)
+}
+
+/// IPv6 address stored as two big-endian 64-bit words (`hi`, `lo`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv6Addr {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Zero IPv6 address (`::`).
+@inline(always)
+pub fn Ipv6Addr.unspecified() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 0u64 }
+}
+
+/// Construct an `Ipv6Addr` from two big-endian 64-bit words.
+@inline(always)
+pub fn Ipv6Addr.from_words(hi: u64, lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi, lo }
+}
+
+/// Construct an `Ipv6Addr` from a 16-byte network-order array.
+@inline(always)
+pub fn Ipv6Addr.from_bytes(b: [u8; 16]) -> Ipv6Addr {
+    let hi: u64 = std.bytes.load_u64_be(b, 0u64)
+    let lo: u64 = std.bytes.load_u64_be(b, 8u64)
+    Ipv6Addr { hi, lo }
+}
+
+/// Load an `Ipv6Addr` directly from a byte slice at offset `at`.
+@inline(always)
+pub fn Ipv6Addr.load_at(data: [u8], at: u64) -> Ipv6Addr {
+    Ipv6Addr {
+        hi: std.bytes.load_u64_be(data, at),
+        lo: std.bytes.load_u64_be(data, at + 8u64),
+    }
+}
+
+/// Convert the IPv6 address to 16 network-order bytes.
+@inline(always)
+pub fn Ipv6Addr.to_bytes(ip: Ipv6Addr) -> [u8; 16] {
+    let hi: u64 = ip.hi
+    let lo: u64 = ip.lo
+    [
+        ((hi >> 56u64) & 0xFFu64).to_u8(),
+        ((hi >> 48u64) & 0xFFu64).to_u8(),
+        ((hi >> 40u64) & 0xFFu64).to_u8(),
+        ((hi >> 32u64) & 0xFFu64).to_u8(),
+        ((hi >> 24u64) & 0xFFu64).to_u8(),
+        ((hi >> 16u64) & 0xFFu64).to_u8(),
+        ((hi >> 8u64) & 0xFFu64).to_u8(),
+        (hi & 0xFFu64).to_u8(),
+        ((lo >> 56u64) & 0xFFu64).to_u8(),
+        ((lo >> 48u64) & 0xFFu64).to_u8(),
+        ((lo >> 40u64) & 0xFFu64).to_u8(),
+        ((lo >> 32u64) & 0xFFu64).to_u8(),
+        ((lo >> 24u64) & 0xFFu64).to_u8(),
+        ((lo >> 16u64) & 0xFFu64).to_u8(),
+        ((lo >> 8u64) & 0xFFu64).to_u8(),
+        (lo & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Push the 16 network-order bytes into a `std.bytes.Bytes` buffer.
+@inline(always)
+pub fn Ipv6Addr.write_into(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    out.push_u64_be(ip.hi)
+    out.push_u64_be(ip.lo)
+}
+
+/// IEEE 802 MAC address stored as 6 octets (`@derive(Copy)`).
+@derive(Copy, Eq, Hash, Show)
+pub struct MacAddr {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+    pub b4: u8
+    pub b5: u8
+}
+
+/// Zero MAC address (`00:00:00:00:00:00`).
+@inline(always)
+pub fn MacAddr.zero() -> MacAddr {
+    MacAddr { b0: 0u8, b1: 0u8, b2: 0u8, b3: 0u8, b4: 0u8, b5: 0u8 }
+}
+
+/// Construct a `MacAddr` from 6 octets.
+@inline(always)
+pub fn MacAddr.from_bytes(b: [u8; 6]) -> MacAddr {
+    MacAddr { b0: b[0], b1: b[1], b2: b[2], b3: b[3], b4: b[4], b5: b[5] }
+}
+
+/// Load a `MacAddr` directly from a byte slice at offset `at`.
+@inline(always)
+pub fn MacAddr.load_at(data: [u8], at: u64) -> MacAddr {
+    MacAddr {
+        b0: data[at],
+        b1: data[at + 1u64],
+        b2: data[at + 2u64],
+        b3: data[at + 3u64],
+        b4: data[at + 4u64],
+        b5: data[at + 5u64],
+    }
+}
+
+/// Return the 6 MAC octets.
+@inline(always)
+pub fn MacAddr.to_bytes(m: MacAddr) -> [u8; 6] {
+    [m.b0, m.b1, m.b2, m.b3, m.b4, m.b5]
+}
+
+/// Push the 6 MAC octets into a `std.bytes.Bytes` buffer.
+@inline(always)
+pub fn MacAddr.write_into(m: MacAddr, mut out: std.bytes.Bytes) {
+    out.push_byte(m.b0)
+    out.push_byte(m.b1)
+    out.push_byte(m.b2)
+    out.push_byte(m.b3)
+    out.push_byte(m.b4)
+    out.push_byte(m.b5)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared across modules
+// ---------------------------------------------------------------------------
+
+/// Default deterministic SipHash key for pure (`caps: []`) template caches.
+/// Callers with host entropy may supply their own `std.crypto.SipKey` via `with_key_and_limit`.
+priv fn default_cache_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x4eu8, 0x65u8, 0x74u8, 0x46u8, 0x6cu8, 0x6fu8, 0x77u8, 0x56u8,
+        0x39u8, 0x49u8, 0x50u8, 0x46u8, 0x49u8, 0x58u8, 0x37u8, 0x30u8,
+    ])
+}
+
+/// Pack `(domain_id, template_id)` into a single 64-bit cache key.
+@inline(always)
+priv fn template_cache_key(domain_id: u32, template_id: u16) -> u64 {
+    (domain_id.to_u64() << 16u64) | template_id.to_u64()
+}
+
+/// Load a big-endian unsigned integer of 1..=8 bytes from `data[at..at + len]`.
+@inline(always)
+priv fn load_be_uint(data: [u8], at: u64, len: u64) -> u64 {
+    if len == 1u64 {
+        data[at].to_u64()
+    } else if len == 2u64 {
+        std.bytes.load_u16_be(data, at).to_u64()
+    } else if len == 4u64 {
+        std.bytes.load_u32_be(data, at).to_u64()
+    } else if len == 8u64 {
+        std.bytes.load_u64_be(data, at)
+    } else {
+        let acc: u64 = 0u64
+        let i: u64 = 0u64
+        while i < len {
+            acc = (acc << 8u64) | data[at + i].to_u64()
+            i += 1u64
+        }
+        acc
+    }
+}
+
+/// Write a big-endian unsigned integer `val` into exactly `len` bytes (`1..=8`).
+priv fn push_be_uint(mut out: std.bytes.Bytes, val: u64, len: u64) fails { NetflowError } {
+    if len == 1u64 {
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if len == 2u64 {
+        out.push_u16_be((val & 0xFFFFu64).to_u16())
+    } else if len == 4u64 {
+        out.push_u32_be((val & 0xFFFF_FFFFu64).to_u32())
+    } else if len == 8u64 {
+        out.push_u64_be(val)
+    } else if len >= 1u64 && len <= 8u64 {
+        let rem: u64 = len
+        while rem > 0u64 {
+            rem -= 1u64
+            let shift: u64 = rem * 8u64
+            out.push_byte(((val >> shift) & 0xFFu64).to_u8())
+        }
+    } else {
+        fail .EncodingError { reason: "unsigned integer wire length must be 1..=8 bytes" }
+    }
+}

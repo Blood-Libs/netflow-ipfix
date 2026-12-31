@@ -1,0 +1,11 @@
+/// Pure Blood binary parser and encoder for Cisco NetFlow v5, v7, v9 (RFC 3954),
+/// and IPFIX (RFC 7011) with stateful template caches, zero-allocation iterators,
+/// Enterprise Information Elements, variable-length fields, and typed field decoding.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "netflow_ipfix"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

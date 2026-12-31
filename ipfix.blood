@@ -1,0 +1,1105 @@
+/// IPFIX (RFC 7011, version 10) parser, stateful template cache, Enterprise Information
+/// Elements, Variable-Length Information Elements (`0xFFFF`), template withdrawal,
+/// zero-copy streaming Set iterator, and binary encoder.
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// IPFIX wire types
+// ---------------------------------------------------------------------------
+
+/// IPFIX 16-byte message header (RFC 7011 Section 3.1).
+@derive(Copy, Eq, Show)
+pub struct IpfixHeader {
+    pub version: u16
+    pub length: u16
+    pub export_time: u32
+    pub sequence_number: u32
+    pub observation_domain_id: u32
+}
+
+/// IPFIX Field Specifier (RFC 7011 Section 3.2): 4 bytes standard, or 8 bytes when
+/// bit 15 (`0x8000`) is set and followed by a 32-bit Enterprise Number.
+@derive(Copy, Eq, Hash, Show)
+pub struct IpfixFieldSpec {
+    /// Information Element ID (`0..=32767`, enterprise MSB stripped).
+    pub field_id: u16
+    /// Field length in bytes, or `0xFFFF` (`IPFIX_VARLEN_SENTINEL`) for variable-length IEs.
+    pub field_length: u16
+    /// Private Enterprise Number when the enterprise bit (`0x8000`) was set on the wire.
+    pub enterprise_number: Option<u32>
+}
+
+/// Construct a standard (IANA) `IpfixFieldSpec`.
+@inline(always)
+pub fn IpfixFieldSpec.iana(field_id: u16, field_length: u16) -> IpfixFieldSpec {
+    IpfixFieldSpec { field_id: field_id & 0x7FFFu16, field_length, enterprise_number: .None }
+}
+
+/// Construct an Enterprise `IpfixFieldSpec` (wire bit `0x8000` + `enterprise_number`).
+@inline(always)
+pub fn IpfixFieldSpec.enterprise(field_id: u16, field_length: u16, enterprise_number: u32) -> IpfixFieldSpec {
+    IpfixFieldSpec {
+        field_id: field_id & 0x7FFFu16,
+        field_length,
+        enterprise_number: .Some(enterprise_number),
+    }
+}
+
+/// True iff this field carries a Private Enterprise Number.
+@inline(always)
+pub fn IpfixFieldSpec.is_enterprise(spec: IpfixFieldSpec) -> bool {
+    spec.enterprise_number.is_some()
+}
+
+/// True iff this field uses RFC 7011 Section 7 variable-length encoding (`field_length == 0xFFFF`).
+@inline(always)
+pub fn IpfixFieldSpec.is_variable_length(spec: IpfixFieldSpec) -> bool {
+    spec.field_length == IPFIX_VARLEN_SENTINEL
+}
+
+/// Resolve this field specifier to a typed `InformationElement`.
+@inline(always)
+pub fn IpfixFieldSpec.ie(spec: IpfixFieldSpec) -> InformationElement {
+    InformationElement.from_ipfix(spec.field_id, spec.enterprise_number)
+}
+
+/// IPFIX Template Record (RFC 7011 Section 3.4.1).
+@derive(Eq, Show)
+pub struct IpfixTemplate {
+    pub template_id: u16
+    pub fields: Vec<IpfixFieldSpec>
+    pub has_varlen: bool
+    /// Exact byte length when `!has_varlen`, or minimum possible record length when `has_varlen`.
+    pub min_record_length: u64
+}
+
+/// Construct an `IpfixTemplate`, computing `has_varlen` and `min_record_length`.
+pub fn IpfixTemplate.new(template_id: u16, move fields: Vec<IpfixFieldSpec>) -> IpfixTemplate {
+    let has_varlen: bool = false
+    let min_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let fl: u16 = fields[i].field_length
+        if fl == IPFIX_VARLEN_SENTINEL {
+            has_varlen = true
+            min_len += 1u64
+        } else {
+            min_len += fl.to_u64()
+        }
+        i += 1u64
+    }
+    IpfixTemplate { template_id, fields, has_varlen, min_record_length: min_len }
+}
+
+/// IPFIX Options Template Record (RFC 7011 Section 3.4.2.2).
+/// The first `scope_field_count` entries of `fields` are Scope Fields; the remainder are Option Fields.
+@derive(Eq, Show)
+pub struct IpfixOptionsTemplate {
+    pub template_id: u16
+    pub scope_field_count: u16
+    pub fields: Vec<IpfixFieldSpec>
+    pub has_varlen: bool
+    pub min_record_length: u64
+}
+
+/// Construct an `IpfixOptionsTemplate`, computing `has_varlen` and `min_record_length`.
+pub fn IpfixOptionsTemplate.new(
+    template_id: u16,
+    scope_field_count: u16,
+    move fields: Vec<IpfixFieldSpec>,
+) -> IpfixOptionsTemplate {
+    let has_varlen: bool = false
+    let min_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let fl: u16 = fields[i].field_length
+        if fl == IPFIX_VARLEN_SENTINEL {
+            has_varlen = true
+            min_len += 1u64
+        } else {
+            min_len += fl.to_u64()
+        }
+        i += 1u64
+    }
+    IpfixOptionsTemplate { template_id, scope_field_count, fields, has_varlen, min_record_length: min_len }
+}
+
+/// Decoded field entry inside an IPFIX Data or Options Data record.
+@derive(Eq, Show)
+pub struct IpfixFieldEntry {
+    pub field_id: u16
+    pub enterprise_number: Option<u32>
+    /// Template field length (`0xFFFF` for variable-length fields, or fixed byte width).
+    pub field_length: u16
+    pub ie: InformationElement
+    pub value: FieldValue
+}
+
+/// Decoded IPFIX Data record.
+@derive(Eq, Show)
+pub struct IpfixDataRecord {
+    pub fields: Vec<IpfixFieldEntry>
+}
+
+/// Decoded IPFIX Set payload.
+@derive(Eq, Show)
+pub enum IpfixSet {
+    /// Set ID 2: Template Set (also carries withdrawn template IDs when `field_count == 0`).
+    Template { templates: Vec<IpfixTemplate>, withdrawn_ids: Vec<u16> }
+    /// Set ID 3: Options Template Set (also carries withdrawn IDs when `field_count == 0`).
+    OptionsTemplate { templates: Vec<IpfixOptionsTemplate>, withdrawn_ids: Vec<u16> }
+    /// Set ID >= 256 decoded using a cached Data Template.
+    Data { template_id: u16, records: Vec<IpfixDataRecord>, padding_len: u16 }
+    /// Set ID >= 256 decoded using a cached Options Template.
+    OptionsData { template_id: u16, scope_field_count: u16, records: Vec<IpfixDataRecord>, padding_len: u16 }
+    /// Set ID >= 256 whose template is not present in the cache.
+    NoTemplate { template_id: u16, raw_data: Vec<u8> }
+    /// Reserved Set ID (`0..=1` or `4..=255`).
+    Reserved { set_id: u16, raw_data: Vec<u8> }
+}
+
+/// Complete decoded IPFIX message (RFC 7011).
+@derive(Eq, Show)
+pub struct IpfixPacket {
+    pub header: IpfixHeader
+    pub sets: Vec<IpfixSet>
+}
+
+// ---------------------------------------------------------------------------
+// Variable-Length Information Element codecs (RFC 7011 Section 7)
+// ---------------------------------------------------------------------------
+
+/// Decode an RFC 7011 Section 7 variable-length prefix starting at `data[at]`.
+/// Returns `(payload_len, next_offset)`.
+/// - Byte `< 255`: 1-byte length `0..=254`.
+/// - Byte `== 255`: followed by 2-byte big-endian `u16` length.
+@inline(always)
+pub fn decode_varlen(data: [u8], at: u64) -> (u64, u64) fails { NetflowError } {
+    if at >= data.len() {
+        fail .InvalidVarLen { offset: at }
+    }
+    let first: u8 = data[at]
+    if first < 255u8 {
+        (first.to_u64(), at + 1u64)
+    } else {
+        if data.len() - at < 3u64 {
+            fail .InvalidVarLen { offset: at }
+        }
+        let len16: u16 = std.bytes.load_u16_be(data, at + 1u64)
+        (len16.to_u64(), at + 3u64)
+    }
+}
+
+/// Encode an RFC 7011 Section 7 variable-length prefix into `out`.
+pub fn encode_varlen(mut out: std.bytes.Bytes, len: u64) fails { NetflowError } {
+    if len < 255u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535u64 {
+        out.push_byte(255u8)
+        out.push_u16_be(len.to_u16())
+    } else {
+        fail .EncodingError { reason: "IPFIX variable-length payload exceeds u16 maximum (65535)" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy streaming IpfixSetIter (@derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-copy raw IPFIX Set yielded by `IpfixSetIter`.
+@derive(Copy)
+pub struct IpfixRawSet {
+    pub set_id: u16
+    pub length: u16
+    pub body: [u8]
+}
+
+/// Zero-copy iterator over Sets inside an IPFIX message (`@derive(Copy)`).
+@derive(Copy)
+pub struct IpfixSetIter {
+    priv data: [u8]
+    priv header: IpfixHeader
+    priv offset: u64
+    priv end: u64
+    priv sets_seen: u64
+    priv max_sets: u64
+}
+
+/// Parse the 16-byte IPFIX message header and initialize a zero-copy `IpfixSetIter`.
+@inline(always)
+pub fn IpfixSetIter.new(data: [u8], max_sets: u64) -> IpfixSetIter fails { NetflowError } {
+    if data.len() < IPFIX_HEADER_LEN {
+        fail .UnexpectedEof { offset: 0u64, needed: IPFIX_HEADER_LEN }
+    }
+    let version: u16 = std.bytes.load_u16_be(data, 0u64)
+    if version != VERSION_IPFIX {
+        fail .UnsupportedVersion { version, offset: 0u64 }
+    }
+    let msg_len: u16 = std.bytes.load_u16_be(data, 2u64)
+    let msg_len_u64: u64 = msg_len.to_u64()
+    if msg_len_u64 < IPFIX_HEADER_LEN {
+        fail .InvalidHeader { reason: "IPFIX message length must be >= 16" }
+    }
+    if data.len() < msg_len_u64 {
+        fail .UnexpectedEof { offset: data.len(), needed: msg_len_u64 }
+    }
+    let header: IpfixHeader = IpfixHeader {
+        version,
+        length: msg_len,
+        export_time: std.bytes.load_u32_be(data, 4u64),
+        sequence_number: std.bytes.load_u32_be(data, 8u64),
+        observation_domain_id: std.bytes.load_u32_be(data, 12u64),
+    }
+    IpfixSetIter {
+        data,
+        header,
+        offset: IPFIX_HEADER_LEN,
+        end: msg_len_u64,
+        sets_seen: 0u64,
+        max_sets,
+    }
+}
+
+/// Return the parsed IPFIX message header.
+@inline(always)
+pub fn IpfixSetIter.header(it: IpfixSetIter) -> IpfixHeader {
+    it.header
+}
+
+/// Total wire length of this IPFIX message (`header.length`).
+@inline(always)
+pub fn IpfixSetIter.packet_len(it: IpfixSetIter) -> u64 {
+    it.end
+}
+
+/// Yield the next zero-copy `IpfixRawSet`, or `.None` at the end of the IPFIX message.
+@inline(always)
+pub fn IpfixSetIter.next(mut it: IpfixSetIter) -> Option<IpfixRawSet> fails { NetflowError } {
+    let off: u64 = it.offset
+    if off >= it.end {
+        return .None
+    }
+    if it.end - off < 4u64 {
+        fail .UnexpectedEof { offset: off, needed: 4u64 }
+    }
+    if it.sets_seen >= it.max_sets {
+        fail .LimitExceeded { what: "IPFIX sets per packet", limit: it.max_sets }
+    }
+    let set_id: u16 = std.bytes.load_u16_be(it.data, off)
+    let length: u16 = std.bytes.load_u16_be(it.data, off + 2u64)
+    let len_u64: u64 = length.to_u64()
+    if len_u64 < 4u64 || len_u64 > it.end - off {
+        fail .InvalidSetLength { set_id, length, offset: off }
+    }
+    let body: [u8] = it.data[off + 4u64..off + len_u64]
+    it.offset = off + len_u64
+    it.sets_seen += 1u64
+    .Some(IpfixRawSet { set_id, length, body })
+}
+
+// ---------------------------------------------------------------------------
+// Stateful IpfixTemplateCache (keyed by (observation_domain_id, template_id))
+// ---------------------------------------------------------------------------
+
+priv struct IpfixTemplateSlot {
+    pub key: u64
+    pub template: IpfixTemplate
+    pub compiled: Vec<CompiledField>
+}
+
+priv struct IpfixOptionsSlot {
+    pub key: u64
+    pub template: IpfixOptionsTemplate
+    pub compiled: Vec<CompiledField>
+}
+
+/// Stateful IPFIX template cache indexed by `(observation_domain_id, template_id)` with
+/// HashDoS-resistant `std.SecureMap`, O(1) bounded eviction, template withdrawal, and 1-slot hot cache.
+pub struct IpfixTemplateCache {
+    priv max_templates: u64
+    priv data_index: std.SecureMap<u64, u64>
+    priv data_slots: Vec<IpfixTemplateSlot>
+    priv data_evict_cursor: u64
+    priv has_last_data: bool
+    priv last_data_key: u64
+    priv last_data_slot: u64
+    priv opt_index: std.SecureMap<u64, u64>
+    priv opt_slots: Vec<IpfixOptionsSlot>
+    priv opt_evict_cursor: u64
+}
+
+/// Create an `IpfixTemplateCache` with default anti-DoS capacity (`1024`).
+pub fn IpfixTemplateCache.new() -> IpfixTemplateCache {
+    IpfixTemplateCache.with_key_and_limit(default_cache_sip_key(), DEFAULT_MAX_TEMPLATES)
+}
+
+/// Create an `IpfixTemplateCache` with an explicit anti-DoS capacity bound.
+pub fn IpfixTemplateCache.with_limit(max_templates: u64) -> IpfixTemplateCache {
+    IpfixTemplateCache.with_key_and_limit(default_cache_sip_key(), max_templates)
+}
+
+/// Create an `IpfixTemplateCache` with a custom SipHash key and capacity bound.
+pub fn IpfixTemplateCache.with_key_and_limit(key: std.crypto.SipKey, max_templates: u64) -> IpfixTemplateCache {
+    let cap: u64 = if max_templates == 0u64 { 1u64 } else { max_templates }
+    let init_cap: u64 = if cap < 64u64 { cap } else { 64u64 }
+    IpfixTemplateCache {
+        max_templates: cap,
+        data_index: std.SecureMap.with_key_and_capacity<u64, u64>(key, init_cap),
+        data_slots: Vec.with_capacity<IpfixTemplateSlot>(init_cap),
+        data_evict_cursor: 0u64,
+        has_last_data: false,
+        last_data_key: 0u64,
+        last_data_slot: 0u64,
+        opt_index: std.SecureMap.with_key_and_capacity<u64, u64>(key, 8u64),
+        opt_slots: Vec.with_capacity<IpfixOptionsSlot>(8u64),
+        opt_evict_cursor: 0u64,
+    }
+}
+
+/// Number of cached IPFIX Data Templates.
+@inline(always)
+pub fn IpfixTemplateCache.len(c: IpfixTemplateCache) -> u64 {
+    c.data_index.len()
+}
+
+/// Number of cached IPFIX Options Templates.
+@inline(always)
+pub fn IpfixTemplateCache.options_len(c: IpfixTemplateCache) -> u64 {
+    c.opt_index.len()
+}
+
+/// Clear all cached IPFIX templates.
+pub fn IpfixTemplateCache.clear(mut c: IpfixTemplateCache) {
+    c.data_index.clear()
+    c.data_slots.clear()
+    c.data_evict_cursor = 0u64
+    c.has_last_data = false
+    c.last_data_key = 0u64
+    c.last_data_slot = 0u64
+    c.opt_index.clear()
+    c.opt_slots.clear()
+    c.opt_evict_cursor = 0u64
+}
+
+priv fn compile_ipfix_fields(fields: [IpfixFieldSpec]) -> Vec<CompiledField> {
+    let n: u64 = fields.len()
+    let out: Vec<CompiledField> = Vec.with_capacity<CompiledField>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let f: IpfixFieldSpec = fields[i]
+        let ie: InformationElement = f.ie()
+        out.push(CompiledField {
+            field_id: f.field_id,
+            field_length: f.field_length,
+            enterprise_number: f.enterprise_number,
+            ie,
+            data_type: ie.data_type(),
+            is_varlen: f.field_length == IPFIX_VARLEN_SENTINEL,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Insert or replace an IPFIX Data Template for `(observation_domain_id, template.template_id)`.
+pub fn IpfixTemplateCache.insert_template(
+    mut c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    move template: IpfixTemplate,
+) {
+    let key: u64 = template_cache_key(observation_domain_id, template.template_id)
+    let _ = c.opt_index.remove(key)
+
+    let compiled: Vec<CompiledField> = compile_ipfix_fields(template.fields.view_of())
+    let entry: IpfixTemplateSlot = IpfixTemplateSlot { key, template, compiled }
+
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.data_slots[slot] = move entry
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+        return
+    }
+
+    if c.data_slots.len() < c.max_templates {
+        let slot: u64 = c.data_slots.len()
+        c.data_slots.push(move entry)
+        c.data_index.insert(key, slot)
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+    } else {
+        let slot: u64 = c.data_evict_cursor % c.max_templates
+        c.data_evict_cursor = (slot + 1u64) % c.max_templates
+        let old_key: u64 = c.data_slots[slot].key
+        let _ = c.data_index.remove(old_key)
+        c.data_slots[slot] = move entry
+        c.data_index.insert(key, slot)
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+    }
+}
+
+/// Insert or replace an IPFIX Options Template for `(observation_domain_id, template.template_id)`.
+pub fn IpfixTemplateCache.insert_options_template(
+    mut c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    move template: IpfixOptionsTemplate,
+) {
+    let key: u64 = template_cache_key(observation_domain_id, template.template_id)
+    let _ = c.data_index.remove(key)
+    if c.has_last_data && c.last_data_key == key {
+        c.has_last_data = false
+    }
+
+    let compiled: Vec<CompiledField> = compile_ipfix_fields(template.fields.view_of())
+    let entry: IpfixOptionsSlot = IpfixOptionsSlot { key, template, compiled }
+
+    if c.opt_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.opt_slots[slot] = move entry
+        return
+    }
+
+    if c.opt_slots.len() < c.max_templates {
+        let slot: u64 = c.opt_slots.len()
+        c.opt_slots.push(move entry)
+        c.opt_index.insert(key, slot)
+    } else {
+        let slot: u64 = c.opt_evict_cursor % c.max_templates
+        c.opt_evict_cursor = (slot + 1u64) % c.max_templates
+        let old_key: u64 = c.opt_slots[slot].key
+        let _ = c.opt_index.remove(old_key)
+        c.opt_slots[slot] = move entry
+        c.opt_index.insert(key, slot)
+    }
+}
+
+/// Withdraw a specific Data Template (RFC 7011 Section 8.1) or all Data Templates for the
+/// domain when `template_id == IPFIX_TEMPLATE_SET_ID` (`2`).
+pub fn IpfixTemplateCache.withdraw_template(
+    mut c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    template_id: u16,
+) {
+    if template_id == IPFIX_TEMPLATE_SET_ID {
+        let dom: u64 = observation_domain_id.to_u64()
+        c.data_index.retain { k, _ => (k >> 16u64) != dom }
+        if c.has_last_data && (c.last_data_key >> 16u64) == dom {
+            c.has_last_data = false
+        }
+        return
+    }
+    let key: u64 = template_cache_key(observation_domain_id, template_id)
+    let _ = c.data_index.remove(key)
+    if c.has_last_data && c.last_data_key == key {
+        c.has_last_data = false
+    }
+}
+
+/// Withdraw a specific Options Template (RFC 7011 Section 8.1) or all Options Templates for
+/// the domain when `template_id == IPFIX_OPTIONS_TEMPLATE_SET_ID` (`3`).
+pub fn IpfixTemplateCache.withdraw_options_template(
+    mut c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    template_id: u16,
+) {
+    if template_id == IPFIX_OPTIONS_TEMPLATE_SET_ID {
+        let dom: u64 = observation_domain_id.to_u64()
+        c.opt_index.retain { k, _ => (k >> 16u64) != dom }
+        return
+    }
+    let key: u64 = template_cache_key(observation_domain_id, template_id)
+    let _ = c.opt_index.remove(key)
+}
+
+/// Lookup the internal Data Template slot for `(observation_domain_id, template_id)`.
+@inline(always)
+pub fn IpfixTemplateCache.lookup_data_slot(
+    mut c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    template_id: u16,
+) -> Option<u64> {
+    let key: u64 = template_cache_key(observation_domain_id, template_id)
+    if c.has_last_data && c.last_data_key == key {
+        return .Some(c.last_data_slot)
+    }
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+        .Some(slot)
+    } else {
+        .None
+    }
+}
+
+/// Borrow a cached IPFIX Data Template without cloning.
+@inline(always)
+pub fn IpfixTemplateCache.get_template_view(
+    c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    template_id: u16,
+) -> Option<view IpfixTemplate> {
+    let key: u64 = template_cache_key(observation_domain_id, template_id)
+    if c.has_last_data && c.last_data_key == key {
+        return .Some(c.data_slots[c.last_data_slot].template)
+    }
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        .Some(c.data_slots[slot].template)
+    } else {
+        .None
+    }
+}
+
+/// Borrow a cached IPFIX Options Template without cloning.
+@inline(always)
+pub fn IpfixTemplateCache.get_options_template_view(
+    c: IpfixTemplateCache,
+    observation_domain_id: u32,
+    template_id: u16,
+) -> Option<view IpfixOptionsTemplate> {
+    let key: u64 = template_cache_key(observation_domain_id, template_id)
+    if c.opt_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        .Some(c.opt_slots[slot].template)
+    } else {
+        .None
+    }
+}
+
+/// Borrow precompiled field metadata for a slot returned by `lookup_data_slot`.
+@inline(always)
+pub fn IpfixTemplateCache.compiled_at(c: IpfixTemplateCache, slot: u64) -> [CompiledField] {
+    c.data_slots[slot].compiled.view_of()
+}
+
+/// True iff the template at `slot` contains any variable-length (`0xFFFF`) field.
+@inline(always)
+pub fn IpfixTemplateCache.has_varlen_at(c: IpfixTemplateCache, slot: u64) -> bool {
+    c.data_slots[slot].template.has_varlen
+}
+
+/// Minimum (or exact when `!has_varlen`) record byte length for `slot`.
+@inline(always)
+pub fn IpfixTemplateCache.min_record_length_at(c: IpfixTemplateCache, slot: u64) -> u64 {
+    c.data_slots[slot].template.min_record_length
+}
+
+// ---------------------------------------------------------------------------
+// IPFIX Set parsers (Template Set, Options Template Set, Data Set)
+// ---------------------------------------------------------------------------
+
+priv fn parse_ipfix_field_specs(
+    body: [u8],
+    start_pos: u64,
+    count: u64,
+) -> (Vec<IpfixFieldSpec>, bool, u64, u64) fails { NetflowError } {
+    let fields: Vec<IpfixFieldSpec> = Vec.with_capacity<IpfixFieldSpec>(count)
+    let has_varlen: bool = false
+    let min_len: u64 = 0u64
+    let pos: u64 = start_pos
+    let n: u64 = body.len()
+    let i: u64 = 0u64
+    while i < count {
+        if n - pos < 4u64 {
+            fail .UnexpectedEof { offset: pos, needed: 4u64 }
+        }
+        let raw_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_len: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        pos += 4u64
+        let is_ent: bool = (raw_id & IPFIX_ENTERPRISE_BIT) != 0u16
+        let field_id: u16 = raw_id & 0x7FFFu16
+        let ent_num: Option<u32> = if is_ent {
+            if n - pos < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64 }
+            }
+            let pen: u32 = std.bytes.load_u32_be(body, pos)
+            pos += 4u64
+            .Some(pen)
+        } else {
+            .None
+        }
+        if field_len == IPFIX_VARLEN_SENTINEL {
+            has_varlen = true
+            min_len += 1u64
+        } else {
+            min_len += field_len.to_u64()
+        }
+        fields.push(IpfixFieldSpec {
+            field_id,
+            field_length: field_len,
+            enterprise_number: ent_num,
+        })
+        i += 1u64
+    }
+    (fields, has_varlen, min_len, pos)
+}
+
+/// Parse an IPFIX Template Set body (`set_id == 2`), updating `cache` (including withdrawals).
+pub fn parse_ipfix_template_set(
+    body: [u8],
+    observation_domain_id: u32,
+    mut cache: IpfixTemplateCache,
+    limits: ParserLimits,
+) -> (Vec<IpfixTemplate>, Vec<u16>) fails { NetflowError } {
+    let templates: Vec<IpfixTemplate> = []
+    let withdrawn: Vec<u16> = []
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while n - pos >= 4u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_count: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        // Trailing all-zero alignment padding
+        if template_id == 0u16 && field_count == 0u16 {
+            break
+        }
+        pos += 4u64
+        if field_count == 0u16 {
+            // RFC 7011 Section 8.1: Template Withdrawal
+            if template_id != IPFIX_TEMPLATE_SET_ID && template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "invalid IPFIX withdrawal template_id" }
+            }
+            cache.withdraw_template(observation_domain_id, template_id)
+            withdrawn.push(template_id)
+        } else {
+            if template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "IPFIX template_id must be >= 256" }
+            }
+            let fc_u64: u64 = field_count.to_u64()
+            if fc_u64 > limits.max_fields_per_template {
+                fail .LimitExceeded { what: "IPFIX template fields", limit: limits.max_fields_per_template }
+            }
+            let (fields, has_varlen, min_len, next_pos) = parse_ipfix_field_specs(body, pos, fc_u64)?
+            pos = next_pos
+            let tpl: IpfixTemplate = IpfixTemplate {
+                template_id,
+                fields,
+                has_varlen,
+                min_record_length: min_len,
+            }
+            cache.insert_template(observation_domain_id, tpl.clone())
+            templates.push(move tpl)
+        }
+    }
+    (templates, withdrawn)
+}
+
+/// Ingest an IPFIX Template Set body (`set_id == 2`) directly into `cache` without cloning templates.
+pub fn ingest_ipfix_template_set(
+    body: [u8],
+    observation_domain_id: u32,
+    mut cache: IpfixTemplateCache,
+    limits: ParserLimits,
+) -> u64 fails { NetflowError } {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while n - pos >= 4u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_count: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        if template_id == 0u16 && field_count == 0u16 {
+            break
+        }
+        pos += 4u64
+        if field_count == 0u16 {
+            if template_id != IPFIX_TEMPLATE_SET_ID && template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "invalid IPFIX withdrawal template_id" }
+            }
+            cache.withdraw_template(observation_domain_id, template_id)
+        } else {
+            if template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "IPFIX template_id must be >= 256" }
+            }
+            let fc_u64: u64 = field_count.to_u64()
+            if fc_u64 > limits.max_fields_per_template {
+                fail .LimitExceeded { what: "IPFIX template fields", limit: limits.max_fields_per_template }
+            }
+            let (fields, has_varlen, min_len, next_pos) = parse_ipfix_field_specs(body, pos, fc_u64)?
+            pos = next_pos
+            cache.insert_template(
+                observation_domain_id,
+                IpfixTemplate { template_id, fields, has_varlen, min_record_length: min_len },
+            )
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Parse an IPFIX Options Template Set body (`set_id == 3`), updating `cache` (including withdrawals).
+pub fn parse_ipfix_options_template_set(
+    body: [u8],
+    observation_domain_id: u32,
+    mut cache: IpfixTemplateCache,
+    limits: ParserLimits,
+) -> (Vec<IpfixOptionsTemplate>, Vec<u16>) fails { NetflowError } {
+    let templates: Vec<IpfixOptionsTemplate> = []
+    let withdrawn: Vec<u16> = []
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while n - pos >= 4u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_count: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        if template_id == 0u16 && field_count == 0u16 {
+            break
+        }
+        if field_count == 0u16 {
+            // RFC 7011 Section 8.1: Options Template Withdrawal is 4 bytes (template_id + field_count=0).
+            pos += 4u64
+            if template_id != IPFIX_OPTIONS_TEMPLATE_SET_ID && template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "invalid IPFIX options withdrawal template_id" }
+            }
+            cache.withdraw_options_template(observation_domain_id, template_id)
+            withdrawn.push(template_id)
+        } else {
+            if n - pos < 6u64 {
+                fail .UnexpectedEof { offset: pos, needed: 6u64 }
+            }
+            let scope_field_count: u16 = std.bytes.load_u16_be(body, pos + 4u64)
+            pos += 6u64
+            if template_id < MIN_TEMPLATE_ID {
+                fail .InvalidTemplate { template_id, reason: "IPFIX options template_id must be >= 256" }
+            }
+            if scope_field_count == 0u16 || scope_field_count > field_count {
+                fail .InvalidTemplate {
+                    template_id,
+                    reason: "IPFIX scope_field_count must satisfy 1 <= scope_field_count <= field_count",
+                }
+            }
+            let fc_u64: u64 = field_count.to_u64()
+            if fc_u64 > limits.max_fields_per_template {
+                fail .LimitExceeded { what: "IPFIX options template fields", limit: limits.max_fields_per_template }
+            }
+            let (fields, has_varlen, min_len, next_pos) = parse_ipfix_field_specs(body, pos, fc_u64)?
+            pos = next_pos
+            let tpl: IpfixOptionsTemplate = IpfixOptionsTemplate {
+                template_id,
+                scope_field_count,
+                fields,
+                has_varlen,
+                min_record_length: min_len,
+            }
+            cache.insert_options_template(observation_domain_id, tpl.clone())
+            templates.push(move tpl)
+        }
+    }
+    (templates, withdrawn)
+}
+
+priv fn decode_ipfix_records(
+    body: [u8],
+    compiled: [CompiledField],
+    has_varlen: bool,
+    min_record_length: u64,
+    max_records: u64,
+) -> (Vec<IpfixDataRecord>, u16) fails { NetflowError } {
+    if min_record_length == 0u64 {
+        fail .InvalidTemplate { template_id: 0u16, reason: "zero-length IPFIX template record" }
+    }
+    let total: u64 = body.len()
+    let fc: u64 = compiled.len()
+    if !has_varlen {
+        let max_fit: u64 = total / min_record_length
+        if max_fit > max_records {
+            fail .LimitExceeded { what: "IPFIX data records per set", limit: max_records }
+        }
+        let records: Vec<IpfixDataRecord> = Vec.with_capacity<IpfixDataRecord>(max_fit)
+        let pos: u64 = 0u64
+        let r: u64 = 0u64
+        while r < max_fit {
+            let fields: Vec<IpfixFieldEntry> = Vec.with_capacity<IpfixFieldEntry>(fc)
+            let f_idx: u64 = 0u64
+            while f_idx < fc {
+                let cf: CompiledField = compiled[f_idx]
+                let fl: u64 = cf.field_length.to_u64()
+                let val: FieldValue = decode_field_view_by_type(cf.data_type, body[pos..pos + fl]).to_owned()
+                fields.push(IpfixFieldEntry {
+                    field_id: cf.field_id,
+                    enterprise_number: cf.enterprise_number,
+                    field_length: cf.field_length,
+                    ie: cf.ie,
+                    value: move val,
+                })
+                pos += fl
+                f_idx += 1u64
+            }
+            records.push(IpfixDataRecord { fields })
+            r += 1u64
+        }
+        let padding_len: u16 = (total - pos).to_u16()
+        return (records, padding_len)
+    }
+
+    // Variable-length template decoding (RFC 7011 Section 7)
+    let records: Vec<IpfixDataRecord> = []
+    let pos: u64 = 0u64
+    while total - pos >= min_record_length {
+        if records.len() >= max_records {
+            fail .LimitExceeded { what: "IPFIX data records per set", limit: max_records }
+        }
+        let fields: Vec<IpfixFieldEntry> = Vec.with_capacity<IpfixFieldEntry>(fc)
+        let f_idx: u64 = 0u64
+        while f_idx < fc {
+            let cf: CompiledField = compiled[f_idx]
+            let fl: u64 = if cf.is_varlen {
+                let (vlen, next_pos) = decode_varlen(body, pos)?
+                pos = next_pos
+                vlen
+            } else {
+                cf.field_length.to_u64()
+            }
+            if total - pos < fl {
+                fail .UnexpectedEof { offset: pos, needed: fl }
+            }
+            let val: FieldValue = decode_field_view_by_type(cf.data_type, body[pos..pos + fl]).to_owned()
+            fields.push(IpfixFieldEntry {
+                field_id: cf.field_id,
+                enterprise_number: cf.enterprise_number,
+                field_length: cf.field_length,
+                ie: cf.ie,
+                value: move val,
+            })
+            pos += fl
+            f_idx += 1u64
+        }
+        records.push(IpfixDataRecord { fields })
+    }
+    let padding_len: u16 = (total - pos).to_u16()
+    (records, padding_len)
+}
+
+/// Parse an IPFIX message using `IpfixTemplateCache` and `limits`.
+pub fn parse_ipfix_with_limits(
+    data: [u8],
+    mut cache: IpfixTemplateCache,
+    limits: ParserLimits,
+) -> IpfixPacket fails { NetflowError } {
+    let it: IpfixSetIter = IpfixSetIter.new(data, limits.max_sets_per_packet)?
+    let header: IpfixHeader = it.header()
+    let sets: Vec<IpfixSet> = []
+    while true {
+        let .Some(raw) = it.next()? else { break }
+        let sid: u16 = raw.set_id
+        if sid == IPFIX_TEMPLATE_SET_ID {
+            let (templates, withdrawn_ids) =
+                parse_ipfix_template_set(raw.body, header.observation_domain_id, mut cache, limits)?
+            sets.push(.Template { templates, withdrawn_ids })
+        } else if sid == IPFIX_OPTIONS_TEMPLATE_SET_ID {
+            let (templates, withdrawn_ids) =
+                parse_ipfix_options_template_set(raw.body, header.observation_domain_id, mut cache, limits)?
+            sets.push(.OptionsTemplate { templates, withdrawn_ids })
+        } else if sid < MIN_TEMPLATE_ID {
+            sets.push(.Reserved { set_id: sid, raw_data: raw.body.to_vec() })
+        } else {
+            if cache.lookup_data_slot(header.observation_domain_id, sid) is .Some(slot) {
+                let compiled: [CompiledField] = cache.compiled_at(slot)
+                let has_vl: bool = cache.has_varlen_at(slot)
+                let min_len: u64 = cache.min_record_length_at(slot)
+                let (records, padding_len) =
+                    decode_ipfix_records(raw.body, compiled, has_vl, min_len, limits.max_records_per_set)?
+                sets.push(.Data { template_id: sid, records, padding_len })
+            } else {
+                let key: u64 = template_cache_key(header.observation_domain_id, sid)
+                if cache.opt_index.get_view(key) is .Some(oslot_view) {
+                    let oslot: u64 = oslot_view
+                    let scope_fc: u16 = cache.opt_slots[oslot].template.scope_field_count
+                    let has_vl: bool = cache.opt_slots[oslot].template.has_varlen
+                    let min_len: u64 = cache.opt_slots[oslot].template.min_record_length
+                    let (records, padding_len) = decode_ipfix_records(
+                        raw.body,
+                        cache.opt_slots[oslot].compiled.view_of(),
+                        has_vl,
+                        min_len,
+                        limits.max_records_per_set,
+                    )?
+                    sets.push(.OptionsData {
+                        template_id: sid,
+                        scope_field_count: scope_fc,
+                        records,
+                        padding_len,
+                    })
+                } else {
+                    sets.push(.NoTemplate { template_id: sid, raw_data: raw.body.to_vec() })
+                }
+            }
+        }
+    }
+    IpfixPacket { header, sets }
+}
+
+/// Parse an IPFIX message using default anti-DoS limits.
+pub fn parse_ipfix(data: [u8], mut cache: IpfixTemplateCache) -> IpfixPacket fails { NetflowError } {
+    parse_ipfix_with_limits(data, mut cache, ParserLimits.default())?
+}
+
+// ---------------------------------------------------------------------------
+// IPFIX binary encoder (RFC 7011)
+// ---------------------------------------------------------------------------
+
+priv fn push_ipfix_field_spec(mut out: std.bytes.Bytes, spec: IpfixFieldSpec) {
+    match spec.enterprise_number {
+        .Some(pen) => {
+            out.push_u16_be((spec.field_id & 0x7FFFu16) | IPFIX_ENTERPRISE_BIT)
+            out.push_u16_be(spec.field_length)
+            out.push_u32_be(pen)
+        },
+        .None => {
+            out.push_u16_be(spec.field_id & 0x7FFFu16)
+            out.push_u16_be(spec.field_length)
+        },
+    }
+}
+
+priv fn encode_ipfix_field_entry(mut out: std.bytes.Bytes, fe: IpfixFieldEntry) fails { NetflowError } {
+    if fe.field_length == IPFIX_VARLEN_SENTINEL {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_field_value(mut tmp, fe.value, 0u16)?
+        encode_varlen(mut out, tmp.len())?
+        out.push_bytes(tmp.view_of())
+    } else {
+        encode_field_value(mut out, fe.value, fe.field_length)?
+    }
+}
+
+priv fn push_ipfix_set_with_padding(
+    mut out: std.bytes.Bytes,
+    set_id: u16,
+    body: [u8],
+    pad_to_32bit: bool,
+    extra_pad: u16,
+) fails { NetflowError } {
+    let pad: u64 = if extra_pad > 0u16 {
+        extra_pad.to_u64()
+    } else if pad_to_32bit {
+        let rem: u64 = (4u64 + body.len()) % 4u64
+        if rem == 0u64 { 0u64 } else { 4u64 - rem }
+    } else {
+        0u64
+    }
+    let total: u64 = 4u64 + body.len() + pad
+    if total > 65535u64 {
+        fail .EncodingError { reason: "IPFIX Set length exceeds u16 maximum (65535)" }
+    }
+    out.push_u16_be(set_id)
+    out.push_u16_be(total.to_u16())
+    out.push_bytes(body)
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(0u8)
+        p += 1u64
+    }
+}
+
+/// Encode an `IpfixPacket` into its canonical RFC 7011 wire representation, automatically
+/// computing `header.length` and emitting enterprise bits (`0x8000`) and variable-length prefixes.
+pub fn encode_ipfix(pkt: IpfixPacket, pad_to_32bit: bool) -> Vec<u8> fails { NetflowError } {
+    let sets_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    let i: u64 = 0u64
+    while i < pkt.sets.len() {
+        body_buf.clear()
+        match pkt.sets[i] {
+            .Template { templates, withdrawn_ids } => {
+                let t: u64 = 0u64
+                while t < templates.len() {
+                    let tpl: view IpfixTemplate = templates[t]
+                    body_buf.push_u16_be(tpl.template_id)
+                    body_buf.push_u16_be(tpl.fields.len().to_u16())
+                    let f: u64 = 0u64
+                    while f < tpl.fields.len() {
+                        push_ipfix_field_spec(mut body_buf, tpl.fields[f])
+                        f += 1u64
+                    }
+                    t += 1u64
+                }
+                let w: u64 = 0u64
+                while w < withdrawn_ids.len() {
+                    body_buf.push_u16_be(withdrawn_ids[w])
+                    body_buf.push_u16_be(0u16)
+                    w += 1u64
+                }
+                push_ipfix_set_with_padding(mut sets_buf, IPFIX_TEMPLATE_SET_ID, body_buf.view_of(), pad_to_32bit, 0u16)?
+            },
+            .OptionsTemplate { templates, withdrawn_ids } => {
+                let t: u64 = 0u64
+                while t < templates.len() {
+                    let tpl: view IpfixOptionsTemplate = templates[t]
+                    body_buf.push_u16_be(tpl.template_id)
+                    body_buf.push_u16_be(tpl.fields.len().to_u16())
+                    body_buf.push_u16_be(tpl.scope_field_count)
+                    let f: u64 = 0u64
+                    while f < tpl.fields.len() {
+                        push_ipfix_field_spec(mut body_buf, tpl.fields[f])
+                        f += 1u64
+                    }
+                    t += 1u64
+                }
+                let w: u64 = 0u64
+                while w < withdrawn_ids.len() {
+                    body_buf.push_u16_be(withdrawn_ids[w])
+                    body_buf.push_u16_be(0u16)
+                    w += 1u64
+                }
+                push_ipfix_set_with_padding(
+                    mut sets_buf,
+                    IPFIX_OPTIONS_TEMPLATE_SET_ID,
+                    body_buf.view_of(),
+                    pad_to_32bit,
+                    0u16,
+                )?
+            },
+            .Data { template_id, records, padding_len } => {
+                let r: u64 = 0u64
+                while r < records.len() {
+                    let rec: view IpfixDataRecord = records[r]
+                    let f: u64 = 0u64
+                    while f < rec.fields.len() {
+                        encode_ipfix_field_entry(mut body_buf, rec.fields[f])?
+                        f += 1u64
+                    }
+                    r += 1u64
+                }
+                push_ipfix_set_with_padding(mut sets_buf, template_id, body_buf.view_of(), pad_to_32bit, padding_len)?
+            },
+            .OptionsData { template_id, records, padding_len, .. } => {
+                let r: u64 = 0u64
+                while r < records.len() {
+                    let rec: view IpfixDataRecord = records[r]
+                    let f: u64 = 0u64
+                    while f < rec.fields.len() {
+                        encode_ipfix_field_entry(mut body_buf, rec.fields[f])?
+                        f += 1u64
+                    }
+                    r += 1u64
+                }
+                push_ipfix_set_with_padding(mut sets_buf, template_id, body_buf.view_of(), pad_to_32bit, padding_len)?
+            },
+            .NoTemplate { template_id, raw_data } => {
+                push_ipfix_set_with_padding(mut sets_buf, template_id, raw_data.view_of(), false, 0u16)?
+            },
+            .Reserved { set_id, raw_data } => {
+                push_ipfix_set_with_padding(mut sets_buf, set_id, raw_data.view_of(), false, 0u16)?
+            },
+        }
+        i += 1u64
+    }
+
+    let total_len: u64 = IPFIX_HEADER_LEN + sets_buf.len()
+    if total_len > 65535u64 {
+        fail .EncodingError { reason: "IPFIX message length exceeds u16 maximum (65535)" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u16_be(VERSION_IPFIX)
+    out.push_u16_be(total_len.to_u16())
+    out.push_u32_be(pkt.header.export_time)
+    out.push_u32_be(pkt.header.sequence_number)
+    out.push_u32_be(pkt.header.observation_domain_id)
+    out.push_bytes(sets_buf.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,692 @@
+/// IANA / Cisco NetFlow v9 (RFC 3954) & IPFIX (RFC 7011) Information Elements,
+/// data-type classification, typed `FieldValue` (owned) and zero-copy `FieldValueView`,
+/// plus big-endian wire encoding/decoding helpers.
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// FieldDataType classification
+// ---------------------------------------------------------------------------
+
+/// Wire data type category used to decode a field's raw bytes into a typed `FieldValue`.
+@derive(Copy, Eq, Show)
+pub enum FieldDataType {
+    /// Big-endian unsigned integer (`U8`, `U16`, `U32`, or `U64` depending on wire length).
+    Unsigned
+    /// 4-byte network-order IPv4 address.
+    Ipv4
+    /// 16-byte network-order IPv6 address.
+    Ipv6
+    /// 6-byte IEEE 802 MAC address.
+    Mac
+    /// Opaque raw octet string / UTF-8 text / variable-length payload.
+    Bytes
+}
+
+// ---------------------------------------------------------------------------
+// InformationElement (85+ IANA/Cisco IEs + Enterprise + Unknown)
+// ---------------------------------------------------------------------------
+
+/// Typed NetFlow v9 / IPFIX Information Element identifier.
+@derive(Copy, Eq, Hash, Show)
+pub enum InformationElement {
+    /// ID 1: `IN_BYTES` / `octetDeltaCount`
+    InBytes
+    /// ID 2: `IN_PKTS` / `packetDeltaCount`
+    InPkts
+    /// ID 3: `FLOWS` / `deltaFlowCount`
+    Flows
+    /// ID 4: `PROTOCOL` / `protocolIdentifier`
+    Protocol
+    /// ID 5: `SRC_TOS` / `ipClassOfService`
+    SrcTos
+    /// ID 6: `TCP_FLAGS` / `tcpControlBits`
+    TcpFlags
+    /// ID 7: `L4_SRC_PORT` / `sourceTransportPort`
+    L4SrcPort
+    /// ID 8: `IPV4_SRC_ADDR` / `sourceIPv4Address`
+    Ipv4SrcAddr
+    /// ID 9: `SRC_MASK` / `sourceIPv4PrefixLength`
+    SrcMask
+    /// ID 10: `INPUT_SNMP` / `ingressInterface`
+    InputSnmp
+    /// ID 11: `L4_DST_PORT` / `destinationTransportPort`
+    L4DstPort
+    /// ID 12: `IPV4_DST_ADDR` / `destinationIPv4Address`
+    Ipv4DstAddr
+    /// ID 13: `DST_MASK` / `destinationIPv4PrefixLength`
+    DstMask
+    /// ID 14: `OUTPUT_SNMP` / `egressInterface`
+    OutputSnmp
+    /// ID 15: `IPV4_NEXT_HOP` / `ipNextHopIPv4Address`
+    Ipv4NextHop
+    /// ID 16: `SRC_AS` / `bgpSourceAsNumber`
+    SrcAs
+    /// ID 17: `DST_AS` / `bgpDestinationAsNumber`
+    DstAs
+    /// ID 18: `BGP_IPV4_NEXT_HOP` / `bgpNextHopIPv4Address`
+    BgpIpv4NextHop
+    /// ID 19: `MUL_DST_PKTS` / `postMCastPacketDeltaCount`
+    MulDstPkts
+    /// ID 20: `MUL_DST_BYTES` / `postMCastOctetDeltaCount`
+    MulDstBytes
+    /// ID 21: `LAST_SWITCHED` / `flowEndSysUpTime`
+    LastSwitched
+    /// ID 22: `FIRST_SWITCHED` / `flowStartSysUpTime`
+    FirstSwitched
+    /// ID 23: `OUT_BYTES` / `postOctetDeltaCount`
+    OutBytes
+    /// ID 24: `OUT_PKTS` / `postPacketDeltaCount`
+    OutPkts
+    /// ID 25: `MIN_PKT_LNGTH` / `minimumIpTotalLength`
+    MinPktLngth
+    /// ID 26: `MAX_PKT_LNGTH` / `maximumIpTotalLength`
+    MaxPktLngth
+    /// ID 27: `IPV6_SRC_ADDR` / `sourceIPv6Address`
+    Ipv6SrcAddr
+    /// ID 28: `IPV6_DST_ADDR` / `destinationIPv6Address`
+    Ipv6DstAddr
+    /// ID 29: `IPV6_SRC_MASK` / `sourceIPv6PrefixLength`
+    Ipv6SrcMask
+    /// ID 30: `IPV6_DST_MASK` / `destinationIPv6PrefixLength`
+    Ipv6DstMask
+    /// ID 31: `IPV6_FLOW_LABEL` / `flowLabelIPv6`
+    Ipv6FlowLabel
+    /// ID 32: `ICMP_TYPE` / `icmpTypeCodeIPv4`
+    IcmpType
+    /// ID 33: `MUL_IGMP_TYPE` / `igmpType`
+    MulIgmpType
+    /// ID 34: `SAMPLING_INTERVAL` / `samplingInterval`
+    SamplingInterval
+    /// ID 35: `SAMPLING_ALGORITHM` / `samplingAlgorithm`
+    SamplingAlgorithm
+    /// ID 36: `FLOW_ACTIVE_TIMEOUT` / `flowActiveTimeout`
+    FlowActiveTimeout
+    /// ID 37: `FLOW_INACTIVE_TIMEOUT` / `flowIdleTimeout`
+    FlowInactiveTimeout
+    /// ID 38: `ENGINE_TYPE` / `engineType`
+    EngineType
+    /// ID 39: `ENGINE_ID` / `engineId`
+    EngineId
+    /// ID 40: `TOTAL_BYTES_EXP` / `exportedOctetTotalCount`
+    TotalBytesExp
+    /// ID 41: `TOTAL_PKTS_EXP` / `exportedMessageTotalCount`
+    TotalPktsExp
+    /// ID 42: `TOTAL_FLOWS_EXP` / `exportedFlowRecordTotalCount`
+    TotalFlowsExp
+    /// ID 44: `IPV4_SRC_PREFIX` / `sourceIPv4Prefix`
+    Ipv4SrcPrefix
+    /// ID 45: `IPV4_DST_PREFIX` / `destinationIPv4Prefix`
+    Ipv4DstPrefix
+    /// ID 46: `MPLS_TOP_LABEL_TYPE` / `mplsTopLabelType`
+    MplsTopLabelType
+    /// ID 47: `MPLS_TOP_LABEL_IP_ADDR` / `mplsTopLabelIPv4Address`
+    MplsTopLabelIpAddr
+    /// ID 48: `FLOW_SAMPLER_ID` / `samplerId`
+    FlowSamplerId
+    /// ID 49: `FLOW_SAMPLER_MODE` / `samplerMode`
+    FlowSamplerMode
+    /// ID 50: `FLOW_SAMPLER_RANDOM_INTERVAL` / `samplerRandomInterval`
+    FlowSamplerRandomInterval
+    /// ID 52: `MIN_TTL` / `minimumTTL`
+    MinTtl
+    /// ID 53: `MAX_TTL` / `maximumTTL`
+    MaxTtl
+    /// ID 54: `IPV4_IDENT` / `fragmentIdentification`
+    Ipv4Ident
+    /// ID 55: `DST_TOS` / `postIpClassOfService`
+    DstTos
+    /// ID 56: `IN_SRC_MAC` / `sourceMacAddress`
+    InSrcMac
+    /// ID 57: `OUT_DST_MAC` / `postDestinationMacAddress`
+    OutDstMac
+    /// ID 58: `SRC_VLAN` / `vlanId`
+    SrcVlan
+    /// ID 59: `DST_VLAN` / `postVlanId`
+    DstVlan
+    /// ID 60: `IP_PROTOCOL_VERSION` / `ipVersion`
+    IpProtocolVersion
+    /// ID 61: `DIRECTION` / `flowDirection`
+    Direction
+    /// ID 62: `IPV6_NEXT_HOP` / `ipNextHopIPv6Address`
+    Ipv6NextHop
+    /// ID 63: `BGP_IPV6_NEXT_HOP` / `bgpNextHopIPv6Address`
+    BgpIpv6NextHop
+    /// ID 64: `IPV6_OPTION_HEADERS` / `ipv6ExtensionHeaders`
+    Ipv6OptionHeaders
+    /// ID 80: `IN_DST_MAC` / `destinationMacAddress`
+    InDstMac
+    /// ID 81: `OUT_SRC_MAC` / `postSourceMacAddress`
+    OutSrcMac
+    /// ID 82: `IF_NAME` / `interfaceName`
+    IfName
+    /// ID 83: `IF_DESC` / `interfaceDescription`
+    IfDesc
+    /// ID 85: `OCTET_TOTAL_COUNT` / `octetTotalCount`
+    OctetTotalCount
+    /// ID 86: `PACKET_TOTAL_COUNT` / `packetTotalCount`
+    PacketTotalCount
+    /// ID 89: `FORWARDING_STATUS` / `forwardingStatus`
+    ForwardingStatus
+    /// ID 95: `APPLICATION_ID` / `applicationId`
+    ApplicationId
+    /// ID 96: `APPLICATION_NAME` / `applicationName`
+    ApplicationName
+    /// ID 130: `EXPORTER_IPV4_ADDRESS` / `exporterIPv4Address`
+    ExporterIpv4Address
+    /// ID 131: `EXPORTER_IPV6_ADDRESS` / `exporterIPv6Address`
+    ExporterIpv6Address
+    /// ID 136: `FLOW_END_REASON` / `flowEndReason`
+    FlowEndReason
+    /// ID 138: `OBSERVATION_POINT_ID` / `observationPointId`
+    ObservationPointId
+    /// ID 139: `ICMP_TYPE_CODE_IPV6` / `icmpTypeCodeIPv6`
+    IcmpTypeCodeIpv6
+    /// ID 148: `FLOW_ID` / `flowId`
+    FlowId
+    /// ID 149: `OBSERVATION_DOMAIN_ID` / `observationDomainId`
+    ObservationDomainId
+    /// ID 150: `FLOW_START_SECONDS` / `flowStartSeconds`
+    FlowStartSeconds
+    /// ID 151: `FLOW_END_SECONDS` / `flowEndSeconds`
+    FlowEndSeconds
+    /// ID 152: `FLOW_START_MILLISECONDS` / `flowStartMilliseconds`
+    FlowStartMilliseconds
+    /// ID 153: `FLOW_END_MILLISECONDS` / `flowEndMilliseconds`
+    FlowEndMilliseconds
+    /// ID 154: `FLOW_START_MICROSECONDS` / `flowStartMicroseconds`
+    FlowStartMicroseconds
+    /// ID 155: `FLOW_END_MICROSECONDS` / `flowEndMicroseconds`
+    FlowEndMicroseconds
+    /// ID 156: `FLOW_START_NANOSECONDS` / `flowStartNanoseconds`
+    FlowStartNanoseconds
+    /// ID 157: `FLOW_END_NANOSECONDS` / `flowEndNanoseconds`
+    FlowEndNanoseconds
+    /// ID 210: `PADDING_OCTETS` / `paddingOctets`
+    PaddingOctets
+    /// ID 225: `POST_NAT_SOURCE_IPV4_ADDRESS` / `postNATSourceIPv4Address`
+    PostNatSourceIpv4Addr
+    /// ID 226: `POST_NAT_DESTINATION_IPV4_ADDRESS` / `postNATDestinationIPv4Address`
+    PostNatDestIpv4Addr
+    /// ID 227: `POST_NAPT_SOURCE_TRANSPORT_PORT` / `postNAPTSourceTransportPort`
+    PostNaptSourcePort
+    /// ID 228: `POST_NAPT_DESTINATION_TRANSPORT_PORT` / `postNAPTDestinationTransportPort`
+    PostNaptDestPort
+    /// ID 230: `NAT_EVENT` / `natEvent`
+    NatEvent
+    /// ID 239: `BIFLOW_DIRECTION` / `biflowDirection`
+    BiflowDirection
+    /// IPFIX Private Enterprise Information Element (bit 15 set in wire ID).
+    Enterprise { enterprise_number: u32, field_id: u16 }
+    /// Any other IANA/vendor Information Element ID.
+    Unknown(u16)
+}
+
+/// Map a standard IANA/Cisco field type ID (`0..=32767`) to an `InformationElement`.
+pub fn InformationElement.from_id(id: u16) -> InformationElement {
+    match id {
+        1u16 => .InBytes,
+        2u16 => .InPkts,
+        3u16 => .Flows,
+        4u16 => .Protocol,
+        5u16 => .SrcTos,
+        6u16 => .TcpFlags,
+        7u16 => .L4SrcPort,
+        8u16 => .Ipv4SrcAddr,
+        9u16 => .SrcMask,
+        10u16 => .InputSnmp,
+        11u16 => .L4DstPort,
+        12u16 => .Ipv4DstAddr,
+        13u16 => .DstMask,
+        14u16 => .OutputSnmp,
+        15u16 => .Ipv4NextHop,
+        16u16 => .SrcAs,
+        17u16 => .DstAs,
+        18u16 => .BgpIpv4NextHop,
+        19u16 => .MulDstPkts,
+        20u16 => .MulDstBytes,
+        21u16 => .LastSwitched,
+        22u16 => .FirstSwitched,
+        23u16 => .OutBytes,
+        24u16 => .OutPkts,
+        25u16 => .MinPktLngth,
+        26u16 => .MaxPktLngth,
+        27u16 => .Ipv6SrcAddr,
+        28u16 => .Ipv6DstAddr,
+        29u16 => .Ipv6SrcMask,
+        30u16 => .Ipv6DstMask,
+        31u16 => .Ipv6FlowLabel,
+        32u16 => .IcmpType,
+        33u16 => .MulIgmpType,
+        34u16 => .SamplingInterval,
+        35u16 => .SamplingAlgorithm,
+        36u16 => .FlowActiveTimeout,
+        37u16 => .FlowInactiveTimeout,
+        38u16 => .EngineType,
+        39u16 => .EngineId,
+        40u16 => .TotalBytesExp,
+        41u16 => .TotalPktsExp,
+        42u16 => .TotalFlowsExp,
+        44u16 => .Ipv4SrcPrefix,
+        45u16 => .Ipv4DstPrefix,
+        46u16 => .MplsTopLabelType,
+        47u16 => .MplsTopLabelIpAddr,
+        48u16 => .FlowSamplerId,
+        49u16 => .FlowSamplerMode,
+        50u16 => .FlowSamplerRandomInterval,
+        52u16 => .MinTtl,
+        53u16 => .MaxTtl,
+        54u16 => .Ipv4Ident,
+        55u16 => .DstTos,
+        56u16 => .InSrcMac,
+        57u16 => .OutDstMac,
+        58u16 => .SrcVlan,
+        59u16 => .DstVlan,
+        60u16 => .IpProtocolVersion,
+        61u16 => .Direction,
+        62u16 => .Ipv6NextHop,
+        63u16 => .BgpIpv6NextHop,
+        64u16 => .Ipv6OptionHeaders,
+        80u16 => .InDstMac,
+        81u16 => .OutSrcMac,
+        82u16 => .IfName,
+        83u16 => .IfDesc,
+        85u16 => .OctetTotalCount,
+        86u16 => .PacketTotalCount,
+        89u16 => .ForwardingStatus,
+        95u16 => .ApplicationId,
+        96u16 => .ApplicationName,
+        130u16 => .ExporterIpv4Address,
+        131u16 => .ExporterIpv6Address,
+        136u16 => .FlowEndReason,
+        138u16 => .ObservationPointId,
+        139u16 => .IcmpTypeCodeIpv6,
+        148u16 => .FlowId,
+        149u16 => .ObservationDomainId,
+        150u16 => .FlowStartSeconds,
+        151u16 => .FlowEndSeconds,
+        152u16 => .FlowStartMilliseconds,
+        153u16 => .FlowEndMilliseconds,
+        154u16 => .FlowStartMicroseconds,
+        155u16 => .FlowEndMicroseconds,
+        156u16 => .FlowStartNanoseconds,
+        157u16 => .FlowEndNanoseconds,
+        210u16 => .PaddingOctets,
+        225u16 => .PostNatSourceIpv4Addr,
+        226u16 => .PostNatDestIpv4Addr,
+        227u16 => .PostNaptSourcePort,
+        228u16 => .PostNaptDestPort,
+        230u16 => .NatEvent,
+        239u16 => .BiflowDirection,
+        _ => .Unknown(id),
+    }
+}
+
+/// Map an IPFIX `(field_id, enterprise_number)` pair to an `InformationElement`.
+@inline(always)
+pub fn InformationElement.from_ipfix(id: u16, enterprise: Option<u32>) -> InformationElement {
+    match enterprise {
+        .Some(ent) => .Enterprise { enterprise_number: ent, field_id: id },
+        .None => InformationElement.from_id(id),
+    }
+}
+
+/// Return the numeric field ID (without the IPFIX enterprise bit).
+pub fn InformationElement.to_id(ie: InformationElement) -> u16 {
+    match ie {
+        .InBytes => 1u16,
+        .InPkts => 2u16,
+        .Flows => 3u16,
+        .Protocol => 4u16,
+        .SrcTos => 5u16,
+        .TcpFlags => 6u16,
+        .L4SrcPort => 7u16,
+        .Ipv4SrcAddr => 8u16,
+        .SrcMask => 9u16,
+        .InputSnmp => 10u16,
+        .L4DstPort => 11u16,
+        .Ipv4DstAddr => 12u16,
+        .DstMask => 13u16,
+        .OutputSnmp => 14u16,
+        .Ipv4NextHop => 15u16,
+        .SrcAs => 16u16,
+        .DstAs => 17u16,
+        .BgpIpv4NextHop => 18u16,
+        .MulDstPkts => 19u16,
+        .MulDstBytes => 20u16,
+        .LastSwitched => 21u16,
+        .FirstSwitched => 22u16,
+        .OutBytes => 23u16,
+        .OutPkts => 24u16,
+        .MinPktLngth => 25u16,
+        .MaxPktLngth => 26u16,
+        .Ipv6SrcAddr => 27u16,
+        .Ipv6DstAddr => 28u16,
+        .Ipv6SrcMask => 29u16,
+        .Ipv6DstMask => 30u16,
+        .Ipv6FlowLabel => 31u16,
+        .IcmpType => 32u16,
+        .MulIgmpType => 33u16,
+        .SamplingInterval => 34u16,
+        .SamplingAlgorithm => 35u16,
+        .FlowActiveTimeout => 36u16,
+        .FlowInactiveTimeout => 37u16,
+        .EngineType => 38u16,
+        .EngineId => 39u16,
+        .TotalBytesExp => 40u16,
+        .TotalPktsExp => 41u16,
+        .TotalFlowsExp => 42u16,
+        .Ipv4SrcPrefix => 44u16,
+        .Ipv4DstPrefix => 45u16,
+        .MplsTopLabelType => 46u16,
+        .MplsTopLabelIpAddr => 47u16,
+        .FlowSamplerId => 48u16,
+        .FlowSamplerMode => 49u16,
+        .FlowSamplerRandomInterval => 50u16,
+        .MinTtl => 52u16,
+        .MaxTtl => 53u16,
+        .Ipv4Ident => 54u16,
+        .DstTos => 55u16,
+        .InSrcMac => 56u16,
+        .OutDstMac => 57u16,
+        .SrcVlan => 58u16,
+        .DstVlan => 59u16,
+        .IpProtocolVersion => 60u16,
+        .Direction => 61u16,
+        .Ipv6NextHop => 62u16,
+        .BgpIpv6NextHop => 63u16,
+        .Ipv6OptionHeaders => 64u16,
+        .InDstMac => 80u16,
+        .OutSrcMac => 81u16,
+        .IfName => 82u16,
+        .IfDesc => 83u16,
+        .OctetTotalCount => 85u16,
+        .PacketTotalCount => 86u16,
+        .ForwardingStatus => 89u16,
+        .ApplicationId => 95u16,
+        .ApplicationName => 96u16,
+        .ExporterIpv4Address => 130u16,
+        .ExporterIpv6Address => 131u16,
+        .FlowEndReason => 136u16,
+        .ObservationPointId => 138u16,
+        .IcmpTypeCodeIpv6 => 139u16,
+        .FlowId => 148u16,
+        .ObservationDomainId => 149u16,
+        .FlowStartSeconds => 150u16,
+        .FlowEndSeconds => 151u16,
+        .FlowStartMilliseconds => 152u16,
+        .FlowEndMilliseconds => 153u16,
+        .FlowStartMicroseconds => 154u16,
+        .FlowEndMicroseconds => 155u16,
+        .FlowStartNanoseconds => 156u16,
+        .FlowEndNanoseconds => 157u16,
+        .PaddingOctets => 210u16,
+        .PostNatSourceIpv4Addr => 225u16,
+        .PostNatDestIpv4Addr => 226u16,
+        .PostNaptSourcePort => 227u16,
+        .PostNaptDestPort => 228u16,
+        .NatEvent => 230u16,
+        .BiflowDirection => 239u16,
+        .Enterprise { field_id, .. } => field_id,
+        .Unknown(id) => id,
+    }
+}
+
+/// Return the Private Enterprise Number if this IE is enterprise-specific.
+@inline(always)
+pub fn InformationElement.enterprise_number(ie: InformationElement) -> Option<u32> {
+    match ie {
+        .Enterprise { enterprise_number, .. } => .Some(enterprise_number),
+        _ => .None,
+    }
+}
+
+/// Classify the expected wire `FieldDataType` for an `InformationElement`.
+@inline(always)
+pub fn InformationElement.data_type(ie: InformationElement) -> FieldDataType {
+    match ie {
+        .Ipv4SrcAddr
+        | .Ipv4DstAddr
+        | .Ipv4NextHop
+        | .BgpIpv4NextHop
+        | .Ipv4SrcPrefix
+        | .Ipv4DstPrefix
+        | .MplsTopLabelIpAddr
+        | .ExporterIpv4Address
+        | .PostNatSourceIpv4Addr
+        | .PostNatDestIpv4Addr => .Ipv4,
+
+        .Ipv6SrcAddr
+        | .Ipv6DstAddr
+        | .Ipv6NextHop
+        | .BgpIpv6NextHop
+        | .ExporterIpv6Address => .Ipv6,
+
+        .InSrcMac | .OutDstMac | .InDstMac | .OutSrcMac => .Mac,
+
+        .IfName
+        | .IfDesc
+        | .ApplicationId
+        | .ApplicationName
+        | .PaddingOctets
+        | .Enterprise { .. }
+        | .Unknown(_) => .Bytes,
+
+        _ => .Unsigned,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FieldValue (owned) & FieldValueView (zero-copy @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Owned typed value decoded from a NetFlow v9 or IPFIX field.
+@derive(Eq, Show)
+pub enum FieldValue {
+    U8(u8)
+    U16(u16)
+    U32(u32)
+    U64(u64)
+    Ipv4(Ipv4Addr)
+    Ipv6(Ipv6Addr)
+    Mac(MacAddr)
+    Bytes(Vec<u8>)
+}
+
+/// Extract an unsigned integer widened to `u64` if this value is `U8`, `U16`, `U32`, or `U64`.
+@inline(always)
+pub fn FieldValue.as_u64(v: FieldValue) -> Option<u64> {
+    match v {
+        .U8(n) => .Some(n.to_u64()),
+        .U16(n) => .Some(n.to_u64()),
+        .U32(n) => .Some(n.to_u64()),
+        .U64(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Extract an `Ipv4Addr` if this value is `.Ipv4`.
+@inline(always)
+pub fn FieldValue.as_ipv4(v: FieldValue) -> Option<Ipv4Addr> {
+    match v {
+        .Ipv4(ip) => .Some(ip),
+        _ => .None,
+    }
+}
+
+/// Extract an `Ipv6Addr` if this value is `.Ipv6`.
+@inline(always)
+pub fn FieldValue.as_ipv6(v: FieldValue) -> Option<Ipv6Addr> {
+    match v {
+        .Ipv6(ip) => .Some(ip),
+        _ => .None,
+    }
+}
+
+/// Extract a `MacAddr` if this value is `.Mac`.
+@inline(always)
+pub fn FieldValue.as_mac(v: FieldValue) -> Option<MacAddr> {
+    match v {
+        .Mac(m) => .Some(m),
+        _ => .None,
+    }
+}
+
+/// Borrow raw bytes if this value is `.Bytes`.
+@inline(always)
+pub fn FieldValue.as_bytes(v: FieldValue) -> Option<[u8]> {
+    match v {
+        .Bytes(b) => .Some(b.view_of()),
+        _ => .None,
+    }
+}
+
+/// Zero-copy typed field value borrowing directly from the packet byte slice (`@derive(Copy)`).
+@derive(Copy, Eq)
+pub enum FieldValueView {
+    U8(u8)
+    U16(u16)
+    U32(u32)
+    U64(u64)
+    Ipv4(Ipv4Addr)
+    Ipv6(Ipv6Addr)
+    Mac(MacAddr)
+    Bytes([u8])
+}
+
+/// Extract an unsigned integer widened to `u64` from a zero-copy `FieldValueView`.
+@inline(always)
+pub fn FieldValueView.as_u64(v: FieldValueView) -> Option<u64> {
+    match v {
+        .U8(n) => .Some(n.to_u64()),
+        .U16(n) => .Some(n.to_u64()),
+        .U32(n) => .Some(n.to_u64()),
+        .U64(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Convert a zero-copy `FieldValueView` into an owned `FieldValue`.
+@inline(always)
+pub fn FieldValueView.to_owned(v: FieldValueView) -> FieldValue {
+    match v {
+        .U8(n) => .U8(n),
+        .U16(n) => .U16(n),
+        .U32(n) => .U32(n),
+        .U64(n) => .U64(n),
+        .Ipv4(ip) => .Ipv4(ip),
+        .Ipv6(ip) => .Ipv6(ip),
+        .Mac(m) => .Mac(m),
+        .Bytes(s) => .Bytes(s.to_vec()),
+    }
+}
+
+/// Decode a raw field slice into a zero-copy `FieldValueView` using the IE's `FieldDataType`.
+@inline(always)
+pub fn decode_field_view(ie: InformationElement, raw: [u8]) -> FieldValueView {
+    decode_field_view_by_type(ie.data_type(), raw)
+}
+
+/// Decode a raw field slice into a zero-copy `FieldValueView` given a precomputed `FieldDataType`.
+@inline(always)
+pub fn decode_field_view_by_type(dtype: FieldDataType, raw: [u8]) -> FieldValueView {
+    let n: u64 = raw.len()
+    match dtype {
+        .Ipv4 => {
+            if n == 4u64 {
+                .Ipv4(Ipv4Addr.load_at(raw, 0u64))
+            } else {
+                .Bytes(raw)
+            }
+        },
+        .Ipv6 => {
+            if n == 16u64 {
+                .Ipv6(Ipv6Addr.load_at(raw, 0u64))
+            } else {
+                .Bytes(raw)
+            }
+        },
+        .Mac => {
+            if n == 6u64 {
+                .Mac(MacAddr.load_at(raw, 0u64))
+            } else {
+                .Bytes(raw)
+            }
+        },
+        .Unsigned => {
+            if n == 1u64 {
+                .U8(raw[0])
+            } else if n == 2u64 {
+                .U16(std.bytes.load_u16_be(raw, 0u64))
+            } else if n == 4u64 {
+                .U32(std.bytes.load_u32_be(raw, 0u64))
+            } else if n == 8u64 {
+                .U64(std.bytes.load_u64_be(raw, 0u64))
+            } else if n == 3u64 {
+                .U32(load_be_uint(raw, 0u64, 3u64).to_u32())
+            } else if n >= 5u64 && n <= 7u64 {
+                .U64(load_be_uint(raw, 0u64, n))
+            } else {
+                .Bytes(raw)
+            }
+        },
+        .Bytes => .Bytes(raw),
+    }
+}
+
+/// Decode a raw field slice into an owned `FieldValue`.
+@inline(always)
+pub fn decode_field_value(ie: InformationElement, raw: [u8]) -> FieldValue {
+    decode_field_view(ie, raw).to_owned()
+}
+
+/// Encode a `FieldValue` into `out` using big-endian wire order.
+/// When `wire_len == 0` (or `0xFFFF` for IPFIX varlen), the natural width of `val` is written.
+pub fn encode_field_value(mut out: std.bytes.Bytes, val: FieldValue, wire_len: u16) fails { NetflowError } {
+    let target_len: u64 = if wire_len == 0u16 || wire_len == IPFIX_VARLEN_SENTINEL {
+        0u64
+    } else {
+        wire_len.to_u64()
+    }
+    match val {
+        .U8(n) => {
+            let w: u64 = if target_len == 0u64 { 1u64 } else { target_len }
+            push_be_uint(mut out, n.to_u64(), w)?
+        },
+        .U16(n) => {
+            let w: u64 = if target_len == 0u64 { 2u64 } else { target_len }
+            push_be_uint(mut out, n.to_u64(), w)?
+        },
+        .U32(n) => {
+            let w: u64 = if target_len == 0u64 { 4u64 } else { target_len }
+            push_be_uint(mut out, n.to_u64(), w)?
+        },
+        .U64(n) => {
+            let w: u64 = if target_len == 0u64 { 8u64 } else { target_len }
+            push_be_uint(mut out, n, w)?
+        },
+        .Ipv4(ip) => {
+            if target_len != 0u64 && target_len != 4u64 {
+                fail .EncodingError { reason: "IPv4 field requires 4-byte wire length" }
+            }
+            ip.write_into(mut out)
+        },
+        .Ipv6(ip) => {
+            if target_len != 0u64 && target_len != 16u64 {
+                fail .EncodingError { reason: "IPv6 field requires 16-byte wire length" }
+            }
+            ip.write_into(mut out)
+        },
+        .Mac(m) => {
+            if target_len != 0u64 && target_len != 6u64 {
+                fail .EncodingError { reason: "MAC field requires 6-byte wire length" }
+            }
+            m.write_into(mut out)
+        },
+        .Bytes(b) => {
+            if target_len != 0u64 && b.len() != target_len {
+                fail .EncodingError { reason: "raw bytes length does not match template field_length" }
+            }
+            out.push_bytes(b.view_of())
+        },
+    }
+}

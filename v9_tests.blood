@@ -1,0 +1,389 @@
+/// Tests for NetFlow v9 (RFC 3954): Template FlowSets, Options Template FlowSets,
+/// Data FlowSets with 32-bit padding, stateful `V9TemplateCache` isolation and anti-DoS eviction,
+/// zero-copy streaming cursors, and wire round-trip encoding.
+namespace netflow_ipfix
+
+priv fn build_v9_ipv4_template(template_id: u16) -> V9Template {
+    V9Template.new(template_id, [
+        V9FieldSpec.new(8u16, 4u16),  // IPV4_SRC_ADDR
+        V9FieldSpec.new(12u16, 4u16), // IPV4_DST_ADDR
+        V9FieldSpec.new(7u16, 2u16),  // L4_SRC_PORT
+        V9FieldSpec.new(11u16, 2u16), // L4_DST_PORT
+        V9FieldSpec.new(4u16, 1u16),  // PROTOCOL
+        V9FieldSpec.new(6u16, 1u16),  // TCP_FLAGS
+        V9FieldSpec.new(1u16, 4u16),  // IN_BYTES
+        V9FieldSpec.new(2u16, 4u16),  // IN_PKTS
+    ]) // 22 bytes per record -> triggers 2 bytes of 32-bit padding for 1 record!
+}
+
+priv fn make_v9_ipv4_record(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    proto: u8,
+    flags: u8,
+    bytes: u32,
+    pkts: u32,
+) -> V9DataRecord {
+    V9DataRecord {
+        fields: [
+            V9FieldEntry { field_type: 8u16, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(src) },
+            V9FieldEntry { field_type: 12u16, field_length: 4u16, ie: .Ipv4DstAddr, value: .Ipv4(dst) },
+            V9FieldEntry { field_type: 7u16, field_length: 2u16, ie: .L4SrcPort, value: .U16(sport) },
+            V9FieldEntry { field_type: 11u16, field_length: 2u16, ie: .L4DstPort, value: .U16(dport) },
+            V9FieldEntry { field_type: 4u16, field_length: 1u16, ie: .Protocol, value: .U8(proto) },
+            V9FieldEntry { field_type: 6u16, field_length: 1u16, ie: .TcpFlags, value: .U8(flags) },
+            V9FieldEntry { field_type: 1u16, field_length: 4u16, ie: .InBytes, value: .U32(bytes) },
+            V9FieldEntry { field_type: 2u16, field_length: 4u16, ie: .InPkts, value: .U32(pkts) },
+        ],
+    }
+}
+
+test "v9_template_and_data_same_packet_with_padding" {
+    let tpl: V9Template = build_v9_ipv4_template(256u16)
+    assert tpl.record_length == 22u64
+    let rec: V9DataRecord = make_v9_ipv4_record(
+        Ipv4Addr.new(10u8, 20u8, 30u8, 40u8),
+        Ipv4Addr.new(1u8, 1u8, 1u8, 1u8),
+        55000u16,
+        443u16,
+        6u8,
+        0x18u8,
+        4096u32,
+        12u32,
+    )
+    let pkt: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 2u16,
+            sys_uptime: 500_000u32,
+            unix_secs: 1_700_000_000u32,
+            sequence_number: 1u32,
+            source_id: 0x0102_0304u32,
+        },
+        flowsets: [
+            .Template([tpl]),
+            .Data { template_id: 256u16, records: [rec], padding_len: 0u16 },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_v9(pkt, true)?
+    // Data FlowSet body = 22 bytes + 2 bytes 32-bit padding = 24 bytes (total FlowSet len = 28)
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    let dec: V9Packet = parse_v9(wire.view_of(), mut cache)?
+    assert cache.len() == 1u64
+    assert dec.header == pkt.header
+    assert dec.flowsets.len() == 2u64
+    match dec.flowsets[1] {
+        .Data { template_id, records, padding_len } => {
+            assert template_id == 256u16
+            assert padding_len == 2u16
+            assert records.len() == 1u64
+            assert records[0].fields[0].value == .Ipv4(Ipv4Addr.new(10u8, 20u8, 30u8, 40u8))
+            assert records[0].fields[6].value == .U32(4096u32)
+            assert records[0].fields[7].value == .U32(12u32)
+        },
+        _ => assert false,
+    }
+    let reencoded: Vec<u8> = encode_v9(dec, true)?
+    assert reencoded == wire
+}
+
+test "v9_stateful_cache_across_packets_and_source_id_isolation" {
+    let cache: V9TemplateCache = V9TemplateCache.new()
+
+    // Source 1 defines template 256 with IPv4 layout (22 bytes)
+    let p1: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 1u16,
+            sys_uptime: 100u32,
+            unix_secs: 1000u32,
+            sequence_number: 1u32,
+            source_id: 100u32,
+        },
+        flowsets: [.Template([build_v9_ipv4_template(256u16)])],
+    }
+    let _ = parse_v9(encode_v9(p1, true)?.view_of(), mut cache)?
+
+    // Source 2 defines template 256 with completely different IPv6 layout (36 bytes)
+    let tpl_v6: V9Template = V9Template.new(256u16, [
+        V9FieldSpec.new(27u16, 16u16), // IPV6_SRC_ADDR
+        V9FieldSpec.new(28u16, 16u16), // IPV6_DST_ADDR
+        V9FieldSpec.new(1u16, 4u16),   // IN_BYTES
+    ])
+    let p2: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 1u16,
+            sys_uptime: 200u32,
+            unix_secs: 1001u32,
+            sequence_number: 1u32,
+            source_id: 200u32,
+        },
+        flowsets: [.Template([tpl_v6])],
+    }
+    let _ = parse_v9(encode_v9(p2, true)?.view_of(), mut cache)?
+    assert cache.len() == 2u64
+
+    // Data packet from source 2 uses source 2's IPv6 template 256
+    let v6_src: Ipv6Addr = Ipv6Addr.from_words(0x2001_0db8_0000_0001u64, 0x0000_0000_0000_000au64)
+    let v6_dst: Ipv6Addr = Ipv6Addr.from_words(0x2001_0db8_0000_0002u64, 0x0000_0000_0000_000bu64)
+    let p3: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 1u16,
+            sys_uptime: 250u32,
+            unix_secs: 1002u32,
+            sequence_number: 2u32,
+            source_id: 200u32,
+        },
+        flowsets: [
+            .Data {
+                template_id: 256u16,
+                records: [
+                    V9DataRecord {
+                        fields: [
+                            V9FieldEntry { field_type: 27u16, field_length: 16u16, ie: .Ipv6SrcAddr, value: .Ipv6(v6_src) },
+                            V9FieldEntry { field_type: 28u16, field_length: 16u16, ie: .Ipv6DstAddr, value: .Ipv6(v6_dst) },
+                            V9FieldEntry { field_type: 1u16, field_length: 4u16, ie: .InBytes, value: .U32(99_000u32) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let dec3: V9Packet = parse_v9(encode_v9(p3, true)?.view_of(), mut cache)?
+    match dec3.flowsets[0] {
+        .Data { records, .. } => {
+            assert records.len() == 1u64
+            assert records[0].fields[0].value == .Ipv6(v6_src)
+            assert records[0].fields[1].value == .Ipv6(v6_dst)
+            assert records[0].fields[2].value == .U32(99_000u32)
+        },
+        _ => assert false,
+    }
+
+    // Source 3 has NO template 256 -> returns NoTemplate
+    let p4: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 1u16,
+            sys_uptime: 300u32,
+            unix_secs: 1003u32,
+            sequence_number: 1u32,
+            source_id: 300u32,
+        },
+        flowsets: [.NoTemplate { template_id: 256u16, raw_data: [1u8, 2u8, 3u8, 4u8] }],
+    }
+    let dec4: V9Packet = parse_v9(encode_v9(p4, false)?.view_of(), mut cache)?
+    assert dec4.flowsets[0] is .NoTemplate { template_id: 256u16, .. }
+}
+
+test "v9_options_template_and_options_data_roundtrip" {
+    let opt_tpl: V9OptionsTemplate = V9OptionsTemplate.new(
+        260u16,
+        [V9FieldSpec.new(1u16, 4u16)], // Scope: System (4 bytes)
+        [
+            V9FieldSpec.new(34u16, 4u16), // SAMPLING_INTERVAL
+            V9FieldSpec.new(35u16, 1u16), // SAMPLING_ALGORITHM
+        ],
+    )
+    let opt_rec: V9OptionsRecord = V9OptionsRecord {
+        scopes: [V9ScopeEntry { scope_type: .System, field_length: 4u16, value: [0u8, 0u8, 0u8, 1u8] }],
+        options: [
+            V9FieldEntry { field_type: 34u16, field_length: 4u16, ie: .SamplingInterval, value: .U32(1000u32) },
+            V9FieldEntry { field_type: 35u16, field_length: 1u16, ie: .SamplingAlgorithm, value: .U8(2u8) },
+        ],
+    }
+    let pkt: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 2u16,
+            sys_uptime: 777u32,
+            unix_secs: 1_700_001_000u32,
+            sequence_number: 5u32,
+            source_id: 1u32,
+        },
+        flowsets: [
+            .OptionsTemplate([opt_tpl]),
+            .OptionsData { template_id: 260u16, records: [opt_rec], padding_len: 0u16 },
+        ],
+    }
+    let wire: Vec<u8> = encode_v9(pkt, true)?
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    let dec: V9Packet = parse_v9(wire.view_of(), mut cache)?
+    assert cache.options_len() == 1u64
+    match dec.flowsets[1] {
+        .OptionsData { template_id, records, padding_len } => {
+            assert template_id == 260u16
+            assert padding_len == 3u16 // 9 bytes data + 3 bytes padding = 12
+            assert records.len() == 1u64
+            assert records[0].scopes[0].scope_type == .System
+            assert records[0].options[0].value == .U32(1000u32)
+            assert records[0].options[1].value == .U8(2u8)
+        },
+        _ => assert false,
+    }
+    assert encode_v9(dec, true)? == wire
+}
+
+test "v9_template_cache_anti_dos_eviction" {
+    let cache: V9TemplateCache = V9TemplateCache.with_limit(2u64)
+    cache.insert_template(1u32, build_v9_ipv4_template(256u16))
+    cache.insert_template(1u32, build_v9_ipv4_template(257u16))
+    assert cache.len() == 2u64
+    // Inserting a 3rd template evicts slot 0 (template 256)
+    cache.insert_template(1u32, build_v9_ipv4_template(258u16))
+    assert cache.len() == 2u64
+    assert cache.get_template_view(1u32, 256u16).is_none()
+    assert cache.get_template_view(1u32, 257u16).is_some()
+    assert cache.get_template_view(1u32, 258u16).is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_v9_data_zero_alloc(wire: [u8], mut cache: V9TemplateCache) -> u64 fails { NetflowError } {
+    let it: V9FlowSetIter = V9FlowSetIter.new(wire, 16u64)?
+    let src_id: u32 = it.header().source_id
+    let total_bytes: u64 = 0u64
+    while true {
+        let .Some(fs) = it.next()? else { break }
+        if fs.flowset_id >= MIN_TEMPLATE_ID {
+            if cache.lookup_data_slot(src_id, fs.flowset_id) is .Some(slot) {
+                let compiled: [CompiledField] = cache.compiled_at(slot)
+                let rec_len: u64 = cache.record_length_at(slot)
+                let pos: u64 = 0u64
+                while fs.body.len() - pos >= rec_len {
+                    let off: u64 = pos
+                    let i: u64 = 0u64
+                    while i < compiled.len() {
+                        let cf: CompiledField = compiled[i]
+                        let fl: u64 = cf.field_length.to_u64()
+                        let v: FieldValueView = decode_field_view_by_type(cf.data_type, fs.body[off..off + fl])
+                        if cf.field_id == 1u16 {
+                            if v.as_u64() is .Some(b) {
+                                total_bytes += b
+                            }
+                        }
+                        off += fl
+                        i += 1u64
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+    }
+    total_bytes
+}
+
+test "v9_streaming_data_decode_zero_heap_allocs" {
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    cache.insert_template(7u32, build_v9_ipv4_template(256u16))
+    let data_pkt: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9,
+            count: 2u16,
+            sys_uptime: 10u32,
+            unix_secs: 20u32,
+            sequence_number: 3u32,
+            source_id: 7u32,
+        },
+        flowsets: [
+            .Data {
+                template_id: 256u16,
+                records: [
+                    make_v9_ipv4_record(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8), Ipv4Addr.new(10u8, 0u8, 0u8, 2u8), 1000u16, 80u16, 6u8, 2u8, 1500u32, 3u32),
+                    make_v9_ipv4_record(Ipv4Addr.new(10u8, 0u8, 0u8, 3u8), Ipv4Addr.new(10u8, 0u8, 0u8, 4u8), 2000u16, 443u16, 6u8, 16u8, 2500u32, 5u32),
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let wire: Vec<u8> = encode_v9(data_pkt, true)?
+    let total_bytes: u64 = stream_v9_data_zero_alloc(wire.view_of(), mut cache)?
+    assert total_bytes == 4000u64
+}
+
+test "v9_malformed_and_limit_errors" {
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    // FlowSet with length < 4
+    let bad_len: Vec<u8> = [
+        0u8, 9u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 2u8, // flowset_id=0, length=2 (<4)
+    ]
+    assert (try parse_v9(bad_len.view_of(), mut cache)) is .Err(.InvalidSetLength { .. })
+
+    // V9 template with IPFIX 0xFFFF sentinel must fail
+    let bad_vl: Vec<u8> = [
+        0u8, 9u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 12u8, // template flowset len=12
+        1u8, 0u8, 0u8, 1u8,  // template_id=256, field_count=1
+        0u8, 82u8, 0xFFu8, 0xFFu8, // varlen sentinel illegal in v9
+    ]
+    assert (try parse_v9(bad_vl.view_of(), mut cache)) is .Err(.InvalidTemplate { .. })
+
+    // V9 template with template_id < 256 fails
+    let bad_tid: Vec<u8> = [
+        0u8, 9u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 12u8,
+        0u8, 200u8, 0u8, 1u8, // template_id=200 < 256
+        0u8, 1u8, 0u8, 4u8,
+    ]
+    assert (try parse_v9(bad_tid.view_of(), mut cache)) is .Err(.InvalidTemplate { template_id: 200u16, .. })
+
+    // FlowSet exceeding max_sets_per_packet rejected
+    let tight: ParserLimits = ParserLimits { max_sets_per_packet: 1u64, ..ParserLimits.default() }
+    let two_fs: V9Packet = V9Packet {
+        header: V9Header { version: VERSION_V9, count: 2u16, sys_uptime: 1u32, unix_secs: 1u32, sequence_number: 1u32, source_id: 1u32 },
+        flowsets: [
+            .Template([build_v9_ipv4_template(256u16)]),
+            .Template([build_v9_ipv4_template(257u16)]),
+        ],
+    }
+    let w2: Vec<u8> = encode_v9(two_fs, true)?
+    assert (try parse_v9_with_limits(w2.view_of(), mut cache, tight)) is .Err(.LimitExceeded { .. })
+}
+
+test "v9_template_redefinition_and_disjoint_data_vs_options" {
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    cache.insert_template(5u32, build_v9_ipv4_template(256u16))
+    assert cache.len() == 1u64
+    assert cache.options_len() == 0u64
+
+    // Redefining ID 256 as an Options Template removes the Data Template cleanly
+    let otpl: V9OptionsTemplate = V9OptionsTemplate.new(
+        256u16,
+        [V9FieldSpec.new(2u16, 4u16)], // Interface scope
+        [V9FieldSpec.new(34u16, 4u16)],
+    )
+    cache.insert_options_template(5u32, move otpl)
+    assert cache.len() == 0u64
+    assert cache.options_len() == 1u64
+    assert cache.get_template_view(5u32, 256u16).is_none()
+    assert cache.get_options_template_view(5u32, 256u16).is_some()
+
+    // Redefining ID 256 back as Data Template removes the Options Template
+    cache.insert_template(5u32, build_v9_ipv4_template(256u16))
+    assert cache.len() == 1u64
+    assert cache.options_len() == 0u64
+    assert cache.get_template_view(5u32, 256u16).is_some()
+    assert cache.get_options_template_view(5u32, 256u16).is_none()
+}
+
+test "v9_multiple_templates_in_single_flowset_and_reserved_flowset" {
+    let pkt: V9Packet = V9Packet {
+        header: V9Header { version: VERSION_V9, count: 3u16, sys_uptime: 50u32, unix_secs: 60u32, sequence_number: 7u32, source_id: 11u32 },
+        flowsets: [
+            .Template([build_v9_ipv4_template(256u16), build_v9_ipv4_template(257u16)]),
+            .Reserved { flowset_id: 99u16, raw_data: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8] },
+        ],
+    }
+    let wire: Vec<u8> = encode_v9(pkt, true)?
+    let cache: V9TemplateCache = V9TemplateCache.new()
+    let dec: V9Packet = parse_v9(wire.view_of(), mut cache)?
+    assert cache.len() == 2u64
+    assert dec.flowsets.len() == 2u64
+    assert dec.flowsets[1] == .Reserved { flowset_id: 99u16, raw_data: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8] }
+}

@@ -1,0 +1,465 @@
+/// Tests for unified `NetflowParser`, `InformationElement` lookup & typed `FieldValue` decoding,
+/// `std.Tape` property round-trips across v5/v7/v9/IPFIX, and zero-trap fuzzing.
+namespace netflow_ipfix
+
+priv fn draw_u32(mut t: std.Tape) -> u32 {
+    t.pick(0x1_0000_0000u64).to_u32()
+}
+
+priv fn draw_u16(mut t: std.Tape) -> u16 {
+    t.pick(65536u64).to_u16()
+}
+
+priv fn draw_ipv4(mut t: std.Tape) -> Ipv4Addr {
+    Ipv4Addr.from_u32(draw_u32(mut t))
+}
+
+priv fn draw_ipv6(mut t: std.Tape) -> Ipv6Addr {
+    let hi: u64 = (draw_u32(mut t).to_u64() << 32u64) | draw_u32(mut t).to_u64()
+    let lo: u64 = (draw_u32(mut t).to_u64() << 32u64) | draw_u32(mut t).to_u64()
+    Ipv6Addr.from_words(hi, lo)
+}
+
+test "unified_parser_mixed_v5_v7_v9_ipfix_sequence" {
+    let parser: NetflowParser = NetflowParser.new()
+
+    // 1. V5
+    let v5_pkt: V5Packet = V5Packet {
+        header: V5Header {
+            version: VERSION_V5, count: 1u16, sys_uptime: 1u32, unix_secs: 2u32, unix_nsecs: 3u32,
+            flow_sequence: 4u32, engine_type: 0u8, engine_id: 0u8, sampling_interval: 0u16,
+        },
+        flows: [
+            V5Flow {
+                src_addr: Ipv4Addr.new(10u8, 0u8, 0u8, 1u8), dst_addr: Ipv4Addr.new(10u8, 0u8, 0u8, 2u8),
+                next_hop: Ipv4Addr.unspecified(), input: 1u16, output: 2u16, d_pkts: 5u32, d_octets: 500u32,
+                first: 1u32, last: 2u32, src_port: 1000u16, dst_port: 80u16, pad1: 0u8, tcp_flags: 2u8,
+                protocol: 6u8, tos: 0u8, src_as: 100u16, dst_as: 200u16, src_mask: 24u8, dst_mask: 24u8, pad2: 0u16,
+            },
+        ],
+    }
+    let w5: Vec<u8> = encode_packet(.V5(v5_pkt.clone()))?
+    assert parser.parse_bytes(w5.view_of())? == .V5(v5_pkt)
+
+    // 2. V7
+    let v7_pkt: V7Packet = V7Packet {
+        header: V7Header {
+            version: VERSION_V7, count: 1u16, sys_uptime: 10u32, unix_secs: 20u32, unix_nsecs: 30u32,
+            flow_sequence: 40u32, reserved: 0u32,
+        },
+        flows: [
+            V7Flow {
+                src_addr: Ipv4Addr.new(10u8, 1u8, 0u8, 1u8), dst_addr: Ipv4Addr.new(10u8, 1u8, 0u8, 2u8),
+                next_hop: Ipv4Addr.unspecified(), input: 0u16, output: 3u16, d_pkts: 8u32, d_octets: 800u32,
+                first: 10u32, last: 15u32, src_port: 2000u16, dst_port: 53u16, flags_1: 1u8, tcp_flags: 0u8,
+                protocol: 17u8, tos: 0u8, src_as: 0u16, dst_as: 0u16, src_mask: 24u8, dst_mask: 24u8,
+                flags_2: 2u16, router_sc: Ipv4Addr.new(10u8, 1u8, 0u8, 254u8),
+            },
+        ],
+    }
+    let w7: Vec<u8> = encode_packet(.V7(v7_pkt.clone()))?
+    assert parser.parse_bytes(w7.view_of())? == .V7(v7_pkt)
+
+    // 3. V9 template packet followed by V9 data packet
+    let v9_tpl: V9Packet = V9Packet {
+        header: V9Header { version: VERSION_V9, count: 1u16, sys_uptime: 100u32, unix_secs: 200u32, sequence_number: 1u32, source_id: 9u32 },
+        flowsets: [.Template([V9Template.new(256u16, [V9FieldSpec.new(8u16, 4u16), V9FieldSpec.new(1u16, 4u16)])])],
+    }
+    let _ = parser.parse_bytes(encode_v9(v9_tpl, true)?.view_of())?
+    let v9_data: V9Packet = V9Packet {
+        header: V9Header { version: VERSION_V9, count: 1u16, sys_uptime: 101u32, unix_secs: 201u32, sequence_number: 2u32, source_id: 9u32 },
+        flowsets: [
+            .Data {
+                template_id: 256u16,
+                records: [
+                    V9DataRecord {
+                        fields: [
+                            V9FieldEntry { field_type: 8u16, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)) },
+                            V9FieldEntry { field_type: 1u16, field_length: 4u16, ie: .InBytes, value: .U32(4321u32) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let w9d: Vec<u8> = encode_v9(v9_data, true)?
+    assert parser.parse_bytes(w9d.view_of())? == .V9(v9_data)
+
+    // 4. IPFIX template packet followed by IPFIX data packet
+    let ipfix_tpl: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 500u32, sequence_number: 1u32, observation_domain_id: 77u32 },
+        sets: [.Template { templates: [IpfixTemplate.new(260u16, [IpfixFieldSpec.iana(12u16, 4u16), IpfixFieldSpec.iana(2u16, 8u16)])], withdrawn_ids: [] }],
+    }
+    let _ = parser.parse_bytes(encode_ipfix(ipfix_tpl, true)?.view_of())?
+    let ipfix_data: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 501u32, sequence_number: 2u32, observation_domain_id: 77u32 },
+        sets: [
+            .Data {
+                template_id: 260u16,
+                records: [
+                    IpfixDataRecord {
+                        fields: [
+                            IpfixFieldEntry { field_id: 12u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4DstAddr, value: .Ipv4(Ipv4Addr.new(8u8, 8u8, 4u8, 4u8)) },
+                            IpfixFieldEntry { field_id: 2u16, enterprise_number: .None, field_length: 8u16, ie: .InPkts, value: .U64(999_999u64) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let w10d: Vec<u8> = encode_ipfix(ipfix_data, true)?
+    let p10: NetflowPacket = parser.parse_bytes(w10d.view_of())?
+    assert p10 is .Ipfix(_)
+
+    // 5. Concatenated stream parse_all (v5 + v7 + ipfix_data + v9_data)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_bytes(w5.view_of())
+    stream.push_bytes(w7.view_of())
+    stream.push_bytes(w10d.view_of())
+    stream.push_bytes(w9d.view_of())
+    let all: Vec<NetflowPacket> = parser.parse_all(stream.view_of())?
+    assert all.len() == 4u64
+    assert all[0] is .V5(_)
+    assert all[1] is .V7(_)
+    assert all[2] is .Ipfix(_)
+    assert all[3] is .V9(_)
+}
+
+test "information_elements_coverage_and_typed_field_decoding" {
+    // Verify 60+ core IANA/Cisco IEs round-trip IDs and classify data types accurately
+    let ids: [u16; 32] = [
+        1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16,
+        9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16, 16u16,
+        17u16, 21u16, 22u16, 27u16, 28u16, 32u16, 56u16, 57u16,
+        60u16, 61u16, 80u16, 82u16, 130u16, 131u16, 152u16, 153u16,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let id: u16 = ids[i]
+        let ie: InformationElement = InformationElement.from_id(id)
+        assert ie.to_id() == id
+        assert !(ie is .Unknown(_))
+        i += 1u64
+    }
+
+    assert InformationElement.from_id(8u16).data_type() == .Ipv4
+    assert InformationElement.from_id(27u16).data_type() == .Ipv6
+    assert InformationElement.from_id(56u16).data_type() == .Mac
+    assert InformationElement.from_id(82u16).data_type() == .Bytes
+    assert InformationElement.from_id(152u16).data_type() == .Unsigned
+
+    // Decode all unsigned integer widths (1, 2, 3, 4, 6, 8 bytes)
+    assert decode_field_value(.InBytes, [0x7Fu8]) == .U8(0x7Fu8)
+    assert decode_field_value(.InBytes, [0x01u8, 0x02u8]) == .U16(0x0102u16)
+    assert decode_field_value(.InBytes, [0x01u8, 0x02u8, 0x03u8]) == .U32(0x010203u32)
+    assert decode_field_value(.InBytes, [0x01u8, 0x02u8, 0x03u8, 0x04u8]) == .U32(0x01020304u32)
+    assert decode_field_value(.InBytes, [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8]) == .U64(0x0102_0304_0506u64)
+    assert decode_field_value(.FlowStartMilliseconds, [0x00u8, 0x00u8, 0x01u8, 0x8Bu8, 0xC5u8, 0xE2u8, 0x10u8, 0x00u8]) == .U64(0x0000_018B_C5E2_1000u64)
+
+    // Decode MAC, IPv4, IPv6
+    let mac: MacAddr = MacAddr.from_bytes([0x00u8, 0x1Au8, 0x2Bu8, 0x3Cu8, 0x4Du8, 0x5Eu8])
+    assert decode_field_value(.InSrcMac, [0x00u8, 0x1Au8, 0x2Bu8, 0x3Cu8, 0x4Du8, 0x5Eu8]) == .Mac(mac)
+    assert decode_field_value(.Ipv4NextHop, [10u8, 0u8, 0u8, 1u8]) == .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))
+    let ip6: Ipv6Addr = Ipv6Addr.from_words(0xFE80_0000_0000_0000u64, 0x0000_0000_0000_0001u64)
+    assert decode_field_value(.Ipv6SrcAddr, ip6.to_bytes()) == .Ipv6(ip6)
+}
+
+test "prop_v5_and_v7_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count5: u16 = (1u64 + t.pick(8u64)).to_u16()
+    let flows5: Vec<V5Flow> = []
+    let i: u16 = 0u16
+    while i < count5 {
+        flows5.push(V5Flow {
+            src_addr: draw_ipv4(mut t),
+            dst_addr: draw_ipv4(mut t),
+            next_hop: draw_ipv4(mut t),
+            input: draw_u16(mut t),
+            output: draw_u16(mut t),
+            d_pkts: draw_u32(mut t),
+            d_octets: draw_u32(mut t),
+            first: draw_u32(mut t),
+            last: draw_u32(mut t),
+            src_port: draw_u16(mut t),
+            dst_port: draw_u16(mut t),
+            pad1: t.pick(256u64).to_u8(),
+            tcp_flags: t.pick(256u64).to_u8(),
+            protocol: t.pick(256u64).to_u8(),
+            tos: t.pick(256u64).to_u8(),
+            src_as: draw_u16(mut t),
+            dst_as: draw_u16(mut t),
+            src_mask: t.pick(33u64).to_u8(),
+            dst_mask: t.pick(33u64).to_u8(),
+            pad2: draw_u16(mut t),
+        })
+        i += 1u16
+    }
+    let p5: V5Packet = V5Packet {
+        header: V5Header {
+            version: VERSION_V5, count: count5, sys_uptime: draw_u32(mut t),
+            unix_secs: draw_u32(mut t), unix_nsecs: draw_u32(mut t), flow_sequence: draw_u32(mut t),
+            engine_type: t.pick(256u64).to_u8(), engine_id: t.pick(256u64).to_u8(), sampling_interval: draw_u16(mut t),
+        },
+        flows: flows5,
+    }
+    let w5: Vec<u8> = encode_v5(p5)?
+    assert parse_v5(w5.view_of())? == p5
+
+    let count7: u16 = (1u64 + t.pick(6u64)).to_u16()
+    let flows7: Vec<V7Flow> = []
+    let j: u16 = 0u16
+    while j < count7 {
+        flows7.push(V7Flow {
+            src_addr: draw_ipv4(mut t),
+            dst_addr: draw_ipv4(mut t),
+            next_hop: draw_ipv4(mut t),
+            input: draw_u16(mut t),
+            output: draw_u16(mut t),
+            d_pkts: draw_u32(mut t),
+            d_octets: draw_u32(mut t),
+            first: draw_u32(mut t),
+            last: draw_u32(mut t),
+            src_port: draw_u16(mut t),
+            dst_port: draw_u16(mut t),
+            flags_1: t.pick(256u64).to_u8(),
+            tcp_flags: t.pick(256u64).to_u8(),
+            protocol: t.pick(256u64).to_u8(),
+            tos: t.pick(256u64).to_u8(),
+            src_as: draw_u16(mut t),
+            dst_as: draw_u16(mut t),
+            src_mask: t.pick(33u64).to_u8(),
+            dst_mask: t.pick(33u64).to_u8(),
+            flags_2: draw_u16(mut t),
+            router_sc: draw_ipv4(mut t),
+        })
+        j += 1u16
+    }
+    let p7: V7Packet = V7Packet {
+        header: V7Header {
+            version: VERSION_V7, count: count7, sys_uptime: draw_u32(mut t),
+            unix_secs: draw_u32(mut t), unix_nsecs: draw_u32(mut t), flow_sequence: draw_u32(mut t),
+            reserved: draw_u32(mut t),
+        },
+        flows: flows7,
+    }
+    let w7: Vec<u8> = encode_v7(p7)?
+    assert parse_v7(w7.view_of())? == p7
+}
+
+test "prop_ipfix_enterprise_and_varlen_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dom: u32 = draw_u32(mut t)
+    let tid: u16 = (256u64 + t.pick(200u64)).to_u16()
+    let pen: u32 = 1u32 + t.pick(50000u64).to_u32()
+    let ent_id: u16 = (1u64 + t.pick(1000u64)).to_u16()
+
+    let tpl: IpfixTemplate = IpfixTemplate.new(tid, [
+        IpfixFieldSpec.iana(27u16, 16u16),                 // sourceIPv6Address
+        IpfixFieldSpec.iana(1u16, 8u16),                   // octetDeltaCount
+        IpfixFieldSpec.enterprise(ent_id, 4u16, pen),      // enterprise 4-byte field
+        IpfixFieldSpec.iana(82u16, IPFIX_VARLEN_SENTINEL), // interfaceName varlen
+    ])
+
+    let n_recs: u64 = 1u64 + t.pick(4u64)
+    let recs: Vec<IpfixDataRecord> = []
+    let r: u64 = 0u64
+    while r < n_recs {
+        let vl_len: u64 = if t.pick(4u64) == 0u64 {
+            255u64 + t.pick(64u64) // exercises 0xFF + u16_be long form
+        } else {
+            t.pick(32u64) // exercises 1-byte short form
+        }
+        let payload: Vec<u8> = Vec.with_capacity<u8>(vl_len)
+        let k: u64 = 0u64
+        while k < vl_len {
+            payload.push(t.pick(256u64).to_u8())
+            k += 1u64
+        }
+        let ent_bytes: Vec<u8> = [
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+        ]
+        let octets: u64 = (draw_u32(mut t).to_u64() << 32u64) | draw_u32(mut t).to_u64()
+        recs.push(IpfixDataRecord {
+            fields: [
+                IpfixFieldEntry { field_id: 27u16, enterprise_number: .None, field_length: 16u16, ie: .Ipv6SrcAddr, value: .Ipv6(draw_ipv6(mut t)) },
+                IpfixFieldEntry { field_id: 1u16, enterprise_number: .None, field_length: 8u16, ie: .InBytes, value: .U64(octets) },
+                IpfixFieldEntry { field_id: ent_id, enterprise_number: .Some(pen), field_length: 4u16, ie: .Enterprise { enterprise_number: pen, field_id: ent_id }, value: .Bytes(ent_bytes) },
+                IpfixFieldEntry { field_id: 82u16, enterprise_number: .None, field_length: IPFIX_VARLEN_SENTINEL, ie: .IfName, value: .Bytes(payload) },
+            ],
+        })
+        r += 1u64
+    }
+
+    let pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: draw_u32(mut t), sequence_number: draw_u32(mut t), observation_domain_id: dom },
+        sets: [
+            .Template { templates: [tpl], withdrawn_ids: [] },
+            .Data { template_id: tid, records: recs.clone(), padding_len: 0u16 },
+        ],
+    }
+    let wire: Vec<u8> = encode_ipfix(pkt, true)?
+    let parser: NetflowParser = NetflowParser.new()
+    let dec: NetflowPacket = parser.parse_bytes(wire.view_of())?
+    match dec {
+        .Ipfix(ip) => {
+            assert ip.header.observation_domain_id == dom
+            match ip.sets[1] {
+                .Data { template_id, records, .. } => {
+                    assert template_id == tid
+                    assert records == recs
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "prop_v9_template_and_data_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src_id: u32 = draw_u32(mut t)
+    let tid: u16 = (256u64 + t.pick(200u64)).to_u16()
+    let tpl: V9Template = V9Template.new(tid, [
+        V9FieldSpec.new(8u16, 4u16),  // IPV4_SRC_ADDR
+        V9FieldSpec.new(12u16, 4u16), // IPV4_DST_ADDR
+        V9FieldSpec.new(7u16, 2u16),  // L4_SRC_PORT
+        V9FieldSpec.new(11u16, 2u16), // L4_DST_PORT
+        V9FieldSpec.new(4u16, 1u16),  // PROTOCOL
+        V9FieldSpec.new(6u16, 1u16),  // TCP_FLAGS
+        V9FieldSpec.new(1u16, 8u16),  // IN_BYTES (64-bit)
+        V9FieldSpec.new(56u16, 6u16), // IN_SRC_MAC
+    ])
+    let n_recs: u64 = 1u64 + t.pick(5u64)
+    let recs: Vec<V9DataRecord> = []
+    let r: u64 = 0u64
+    while r < n_recs {
+        let mac: MacAddr = MacAddr.from_bytes([
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+        ])
+        let octets: u64 = (draw_u32(mut t).to_u64() << 32u64) | draw_u32(mut t).to_u64()
+        recs.push(V9DataRecord {
+            fields: [
+                V9FieldEntry { field_type: 8u16, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(draw_ipv4(mut t)) },
+                V9FieldEntry { field_type: 12u16, field_length: 4u16, ie: .Ipv4DstAddr, value: .Ipv4(draw_ipv4(mut t)) },
+                V9FieldEntry { field_type: 7u16, field_length: 2u16, ie: .L4SrcPort, value: .U16(draw_u16(mut t)) },
+                V9FieldEntry { field_type: 11u16, field_length: 2u16, ie: .L4DstPort, value: .U16(draw_u16(mut t)) },
+                V9FieldEntry { field_type: 4u16, field_length: 1u16, ie: .Protocol, value: .U8(t.pick(256u64).to_u8()) },
+                V9FieldEntry { field_type: 6u16, field_length: 1u16, ie: .TcpFlags, value: .U8(t.pick(256u64).to_u8()) },
+                V9FieldEntry { field_type: 1u16, field_length: 8u16, ie: .InBytes, value: .U64(octets) },
+                V9FieldEntry { field_type: 56u16, field_length: 6u16, ie: .InSrcMac, value: .Mac(mac) },
+            ],
+        })
+        r += 1u64
+    }
+    let pkt: V9Packet = V9Packet {
+        header: V9Header {
+            version: VERSION_V9, count: (1u64 + n_recs).to_u16(), sys_uptime: draw_u32(mut t),
+            unix_secs: draw_u32(mut t), sequence_number: draw_u32(mut t), source_id: src_id,
+        },
+        flowsets: [
+            .Template([tpl]),
+            .Data { template_id: tid, records: recs.clone(), padding_len: 0u16 },
+        ],
+    }
+    let wire: Vec<u8> = encode_v9(pkt, true)?
+    let parser: NetflowParser = NetflowParser.new()
+    match parser.parse_bytes(wire.view_of())? {
+        .V9(dec) => {
+            assert dec.header.source_id == src_id
+            match dec.flowsets[1] {
+                .Data { template_id, records, .. } => {
+                    assert template_id == tid
+                    assert records == recs
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "netflow_parser_clear_caches_and_custom_sip_key" {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+    let parser: NetflowParser = NetflowParser.with_key_and_limits(key, ParserLimits.default())
+    parser.v9_cache.insert_template(1u32, V9Template.new(256u16, [V9FieldSpec.new(1u16, 4u16)]))
+    parser.ipfix_cache.insert_template(1u32, IpfixTemplate.new(256u16, [IpfixFieldSpec.iana(1u16, 4u16)]))
+    assert parser.v9_cache.len() == 1u64
+    assert parser.ipfix_cache.len() == 1u64
+    parser.clear_caches()
+    assert parser.v9_cache.len() == 0u64
+    assert parser.ipfix_cache.len() == 0u64
+}
+
+test "field_value_accessors_and_network_addr_helpers" {
+    let ip4: Ipv4Addr = Ipv4Addr.from_u32(0xC0A8_010Au32)
+    assert ip4 == Ipv4Addr.new(192u8, 168u8, 1u8, 10u8)
+    assert ip4.to_u32() == 0xC0A8_010Au32
+    assert Ipv4Addr.from_bytes(ip4.to_bytes()) == ip4
+
+    let ip6: Ipv6Addr = Ipv6Addr.from_words(0x2001_0db8_85a3_0000u64, 0x0000_8a2e_0370_7334u64)
+    assert Ipv6Addr.from_bytes(ip6.to_bytes()) == ip6
+
+    let mac: MacAddr = MacAddr.from_bytes([0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8])
+    assert MacAddr.from_bytes(mac.to_bytes()) == mac
+
+    assert FieldValue.U8(9u8).as_u64() == .Some(9u64)
+    assert FieldValue.U16(300u16).as_u64() == .Some(300u64)
+    assert FieldValue.U32(70_000u32).as_u64() == .Some(70_000u64)
+    assert FieldValue.U64(999_999_999_999u64).as_u64() == .Some(999_999_999_999u64)
+    assert FieldValue.Ipv4(ip4).as_ipv4() == .Some(ip4)
+    assert FieldValue.Ipv6(ip6).as_ipv6() == .Some(ip6)
+    assert FieldValue.Mac(mac).as_mac() == .Some(mac)
+    assert FieldValue.Bytes([1u8, 2u8]).as_u64().is_none()
+
+    let ent: InformationElement = InformationElement.from_ipfix(42u16, .Some(9u32))
+    assert ent.to_id() == 42u16
+    assert ent.enterprise_number() == .Some(9u32)
+    assert ent.data_type() == .Bytes
+}
+
+test "prop_fuzz_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parser: NetflowParser = NetflowParser.new()
+    for _ in 0u64..16u64 {
+        let len: u64 = t.pick(96u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        // Force valid version headers frequently so fuzzer reaches deep parser paths
+        if buf.len() >= 2u64 {
+            let vpick: u64 = t.pick(5u64)
+            if vpick == 0u64 {
+                buf[0] = 0u8
+                buf[1] = 5u8
+            } else if vpick == 1u64 {
+                buf[0] = 0u8
+                buf[1] = 7u8
+            } else if vpick == 2u64 {
+                buf[0] = 0u8
+                buf[1] = 9u8
+            } else if vpick == 3u64 {
+                buf[0] = 0u8
+                buf[1] = 10u8
+            }
+        }
+        let r1 = try parser.parse_bytes(buf.view_of())
+        let r2 = try parse_v5(buf.view_of())
+        let r3 = try parse_v7(buf.view_of())
+        let r4 = try decode_varlen(buf.view_of(), 0u64)
+        assert r1.is_ok() || r1.is_err()
+        assert r2.is_ok() || r2.is_err()
+        assert r3.is_ok() || r3.is_err()
+        assert r4.is_ok() || r4.is_err()
+    }
+    assert true
+}

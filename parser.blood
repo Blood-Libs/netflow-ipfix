@@ -1,0 +1,162 @@
+/// Unified stateful `NetflowParser` auto-detecting Cisco NetFlow v5, v7, v9 (RFC 3954),
+/// and IPFIX (RFC 7011), preserving v9 and IPFIX template caches across packets,
+/// plus unified packet encoding and zero-copy streaming helpers.
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// Unified NetflowPacket enum
+// ---------------------------------------------------------------------------
+
+/// Decoded packet of any supported NetFlow / IPFIX version.
+@derive(Eq, Show)
+pub enum NetflowPacket {
+    V5(V5Packet)
+    V7(V7Packet)
+    V9(V9Packet)
+    Ipfix(IpfixPacket)
+}
+
+/// Detect the NetFlow/IPFIX wire version (`5`, `7`, `9`, or `10`) from the first 2 bytes.
+@inline(always)
+pub fn peek_version(data: [u8]) -> u16 fails { NetflowError } {
+    if data.len() < 2u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 2u64 }
+    }
+    std.bytes.load_u16_be(data, 0u64)
+}
+
+/// Encode any `NetflowPacket` back to wire bytes.
+pub fn encode_packet(pkt: NetflowPacket) -> Vec<u8> fails { NetflowError } {
+    match pkt {
+        .V5(p) => encode_v5(p)?,
+        .V7(p) => encode_v7(p)?,
+        .V9(p) => encode_v9(p, true)?,
+        .Ipfix(p) => encode_ipfix(p, true)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified stateful NetflowParser
+// ---------------------------------------------------------------------------
+
+/// Stateful unified parser for NetFlow v5, v7, v9, and IPFIX.
+/// Maintains independent `(source_id, template_id)` v9 and `(observation_domain_id, template_id)`
+/// IPFIX template caches across consecutive calls to `parse_bytes`.
+pub struct NetflowParser {
+    pub v9_cache: V9TemplateCache
+    pub ipfix_cache: IpfixTemplateCache
+    pub limits: ParserLimits
+}
+
+/// Construct a `NetflowParser` with default anti-DoS limits.
+pub fn NetflowParser.new() -> NetflowParser {
+    NetflowParser.with_limits(ParserLimits.default())
+}
+
+/// Construct a `NetflowParser` with explicit anti-DoS limits.
+pub fn NetflowParser.with_limits(limits: ParserLimits) -> NetflowParser {
+    NetflowParser {
+        v9_cache: V9TemplateCache.with_limit(limits.max_templates),
+        ipfix_cache: IpfixTemplateCache.with_limit(limits.max_templates),
+        limits,
+    }
+}
+
+/// Construct a `NetflowParser` with a caller-supplied SipHash key and anti-DoS limits.
+pub fn NetflowParser.with_key_and_limits(key: std.crypto.SipKey, limits: ParserLimits) -> NetflowParser {
+    NetflowParser {
+        v9_cache: V9TemplateCache.with_key_and_limit(key, limits.max_templates),
+        ipfix_cache: IpfixTemplateCache.with_key_and_limit(key, limits.max_templates),
+        limits,
+    }
+}
+
+/// Clear both the NetFlow v9 and IPFIX template caches.
+pub fn NetflowParser.clear_caches(mut p: NetflowParser) {
+    p.v9_cache.clear()
+    p.ipfix_cache.clear()
+}
+
+/// Parse a single NetFlow v5, v7, v9, or IPFIX packet from `data`, updating template caches.
+pub fn NetflowParser.parse_bytes(mut p: NetflowParser, data: [u8]) -> NetflowPacket fails { NetflowError } {
+    let ver: u16 = peek_version(data)?
+    if ver == VERSION_V5 {
+        .V5(parse_v5(data)?)
+    } else if ver == VERSION_V7 {
+        .V7(parse_v7(data)?)
+    } else if ver == VERSION_V9 {
+        .V9(parse_v9_with_limits(data, mut p.v9_cache, p.limits)?)
+    } else if ver == VERSION_IPFIX {
+        .Ipfix(parse_ipfix_with_limits(data, mut p.ipfix_cache, p.limits)?)
+    } else {
+        fail .UnsupportedVersion { version: ver, offset: 0u64 }
+    }
+}
+
+/// Parse a stream of one or more concatenated packets from `data`.
+/// Note: NetFlow v9 carries no total packet-length field (RFC 3954), so a v9 packet consumes
+/// the remainder of `data`.
+pub fn NetflowParser.parse_all(mut p: NetflowParser, data: [u8]) -> Vec<NetflowPacket> fails { NetflowError } {
+    let out: Vec<NetflowPacket> = []
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let slice: [u8] = data[pos..n]
+        let ver: u16 = peek_version(slice)?
+        if ver == VERSION_V5 {
+            let it: V5FlowIter = V5FlowIter.new(slice)?
+            let pkt_len: u64 = it.packet_len()
+            let header: V5Header = it.header()
+            let flows: Vec<V5Flow> = Vec.with_capacity<V5Flow>(header.count.to_u64())
+            while true {
+                let .Some(flow) = it.next() else { break }
+                flows.push(flow)
+            }
+            out.push(.V5(V5Packet { header, flows }))
+            pos += pkt_len
+        } else if ver == VERSION_V7 {
+            let it: V7FlowIter = V7FlowIter.new(slice)?
+            let pkt_len: u64 = it.packet_len()
+            let header: V7Header = it.header()
+            let flows: Vec<V7Flow> = Vec.with_capacity<V7Flow>(header.count.to_u64())
+            while true {
+                let .Some(flow) = it.next() else { break }
+                flows.push(flow)
+            }
+            out.push(.V7(V7Packet { header, flows }))
+            pos += pkt_len
+        } else if ver == VERSION_IPFIX {
+            let pkt: IpfixPacket = parse_ipfix_with_limits(slice, mut p.ipfix_cache, p.limits)?
+            let pkt_len: u64 = pkt.header.length.to_u64()
+            out.push(.Ipfix(move pkt))
+            pos += pkt_len
+        } else if ver == VERSION_V9 {
+            let pkt: V9Packet = parse_v9_with_limits(slice, mut p.v9_cache, p.limits)?
+            out.push(.V9(move pkt))
+            pos = n
+        } else {
+            fail .UnsupportedVersion { version: ver, offset: pos }
+        }
+    }
+    out
+}
+
+/// Zero-copy streaming helper: ingest a v9 Template FlowSet (`id=0`) directly into `p.v9_cache`.
+@inline(always)
+pub fn NetflowParser.ingest_v9_templates(
+    mut p: NetflowParser,
+    body: [u8],
+    source_id: u32,
+) -> u64 fails { NetflowError } {
+    ingest_v9_template_flowset(body, source_id, mut p.v9_cache, p.limits)?
+}
+
+/// Zero-copy streaming helper: ingest an IPFIX Template Set (`id=2`) directly into `p.ipfix_cache`.
+@inline(always)
+pub fn NetflowParser.ingest_ipfix_templates(
+    mut p: NetflowParser,
+    body: [u8],
+    observation_domain_id: u32,
+) -> u64 fails { NetflowError } {
+    ingest_ipfix_template_set(body, observation_domain_id, mut p.ipfix_cache, p.limits)?
+}

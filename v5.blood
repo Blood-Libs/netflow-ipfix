@@ -1,0 +1,239 @@
+/// Cisco NetFlow Version 5 parser, zero-allocation `V5FlowIter`, and binary encoder.
+///
+/// Wire layout:
+/// - 24-byte big-endian header (`version=5`, `count` in `1..=30`, timestamps, sequence, engine, sampling)
+/// - `count` fixed 48-byte flow records
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// NetFlow v5 types
+// ---------------------------------------------------------------------------
+
+/// NetFlow v5 24-byte packet header (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct V5Header {
+    pub version: u16
+    pub count: u16
+    pub sys_uptime: u32
+    pub unix_secs: u32
+    pub unix_nsecs: u32
+    pub flow_sequence: u32
+    pub engine_type: u8
+    pub engine_id: u8
+    pub sampling_interval: u16
+}
+
+/// Extract the 2-bit sampling mode from `sampling_interval` (top 2 bits).
+@inline(always)
+pub fn V5Header.sampling_mode(h: V5Header) -> u8 {
+    ((h.sampling_interval >> 14u16) & 0x03u16).to_u8()
+}
+
+/// Extract the 14-bit sampling rate from `sampling_interval` (low 14 bits).
+@inline(always)
+pub fn V5Header.sampling_rate(h: V5Header) -> u16 {
+    h.sampling_interval & 0x3FFFu16
+}
+
+/// NetFlow v5 48-byte fixed flow record (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct V5Flow {
+    pub src_addr: Ipv4Addr
+    pub dst_addr: Ipv4Addr
+    pub next_hop: Ipv4Addr
+    pub input: u16
+    pub output: u16
+    pub d_pkts: u32
+    pub d_octets: u32
+    pub first: u32
+    pub last: u32
+    pub src_port: u16
+    pub dst_port: u16
+    pub pad1: u8
+    pub tcp_flags: u8
+    pub protocol: u8
+    pub tos: u8
+    pub src_as: u16
+    pub dst_as: u16
+    pub src_mask: u8
+    pub dst_mask: u8
+    pub pad2: u16
+}
+
+/// Owned NetFlow v5 packet (`header` + `flows`).
+@derive(Eq, Show)
+pub struct V5Packet {
+    pub header: V5Header
+    pub flows: Vec<V5Flow>
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation V5FlowIter (@derive(Copy) over [u8])
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over NetFlow v5 48-byte records inside a borrowed packet slice.
+@derive(Copy)
+pub struct V5FlowIter {
+    priv data: [u8]
+    priv header: V5Header
+    priv offset: u64
+    priv remaining: u16
+}
+
+/// Parse the 24-byte NetFlow v5 header and validate that all `count` records fit in `data`.
+@inline(always)
+pub fn V5FlowIter.new(data: [u8]) -> V5FlowIter fails { NetflowError } {
+    if data.len() < V5_HEADER_LEN {
+        fail .UnexpectedEof { offset: 0u64, needed: V5_HEADER_LEN }
+    }
+    let version: u16 = std.bytes.load_u16_be(data, 0u64)
+    if version != VERSION_V5 {
+        fail .UnsupportedVersion { version, offset: 0u64 }
+    }
+    let count: u16 = std.bytes.load_u16_be(data, 2u64)
+    if count == 0u16 || count > V5_MAX_FLOWS {
+        fail .InvalidFlowCount { count, max: V5_MAX_FLOWS }
+    }
+    let total_bytes: u64 = V5_HEADER_LEN + count.to_u64() * V5_RECORD_LEN
+    if data.len() < total_bytes {
+        fail .UnexpectedEof { offset: data.len(), needed: total_bytes }
+    }
+    let header: V5Header = V5Header {
+        version,
+        count,
+        sys_uptime: std.bytes.load_u32_be(data, 4u64),
+        unix_secs: std.bytes.load_u32_be(data, 8u64),
+        unix_nsecs: std.bytes.load_u32_be(data, 12u64),
+        flow_sequence: std.bytes.load_u32_be(data, 16u64),
+        engine_type: data[20],
+        engine_id: data[21],
+        sampling_interval: std.bytes.load_u16_be(data, 22u64),
+    }
+    V5FlowIter {
+        data,
+        header,
+        offset: V5_HEADER_LEN,
+        remaining: count,
+    }
+}
+
+/// Return the parsed NetFlow v5 header.
+@inline(always)
+pub fn V5FlowIter.header(it: V5FlowIter) -> V5Header {
+    it.header
+}
+
+/// Number of unread flow records remaining in this packet.
+@inline(always)
+pub fn V5FlowIter.remaining(it: V5FlowIter) -> u16 {
+    it.remaining
+}
+
+/// Total wire length in bytes of this NetFlow v5 packet (`24 + count * 48`).
+@inline(always)
+pub fn V5FlowIter.packet_len(it: V5FlowIter) -> u64 {
+    V5_HEADER_LEN + it.header.count.to_u64() * V5_RECORD_LEN
+}
+
+/// Decode the next 48-byte `V5Flow` record without any heap allocation.
+@inline(always)
+@overflow(wrap)
+pub fn V5FlowIter.next(mut it: V5FlowIter) -> Option<V5Flow> {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let off: u64 = it.offset
+    let d: [u8] = it.data
+    let flow: V5Flow = V5Flow {
+        src_addr: Ipv4Addr.load_at(d, off),
+        dst_addr: Ipv4Addr.load_at(d, off + 4u64),
+        next_hop: Ipv4Addr.load_at(d, off + 8u64),
+        input: std.bytes.load_u16_be(d, off + 12u64),
+        output: std.bytes.load_u16_be(d, off + 14u64),
+        d_pkts: std.bytes.load_u32_be(d, off + 16u64),
+        d_octets: std.bytes.load_u32_be(d, off + 20u64),
+        first: std.bytes.load_u32_be(d, off + 24u64),
+        last: std.bytes.load_u32_be(d, off + 28u64),
+        src_port: std.bytes.load_u16_be(d, off + 32u64),
+        dst_port: std.bytes.load_u16_be(d, off + 34u64),
+        pad1: d[off + 36u64],
+        tcp_flags: d[off + 37u64],
+        protocol: d[off + 38u64],
+        tos: d[off + 39u64],
+        src_as: std.bytes.load_u16_be(d, off + 40u64),
+        dst_as: std.bytes.load_u16_be(d, off + 42u64),
+        src_mask: d[off + 44u64],
+        dst_mask: d[off + 45u64],
+        pad2: std.bytes.load_u16_be(d, off + 46u64),
+    }
+    it.offset = off + V5_RECORD_LEN
+    it.remaining -= 1u16
+    .Some(flow)
+}
+
+// ---------------------------------------------------------------------------
+// Owned parser & encoder
+// ---------------------------------------------------------------------------
+
+/// Parse a NetFlow v5 packet into an owned `V5Packet`.
+pub fn parse_v5(data: [u8]) -> V5Packet fails { NetflowError } {
+    let it: V5FlowIter = V5FlowIter.new(data)?
+    let header: V5Header = it.header()
+    let flows: Vec<V5Flow> = Vec.with_capacity<V5Flow>(header.count.to_u64())
+    while true {
+        let .Some(flow) = it.next() else { break }
+        flows.push(flow)
+    }
+    V5Packet { header, flows }
+}
+
+/// Encode a NetFlow v5 header and flow slice directly into `out`.
+pub fn encode_v5_into(mut out: std.bytes.Bytes, header: V5Header, flows: [V5Flow]) fails { NetflowError } {
+    let n: u64 = flows.len()
+    if n == 0u64 || n > V5_MAX_FLOWS.to_u64() {
+        fail .InvalidFlowCount { count: n.to_u16(), max: V5_MAX_FLOWS }
+    }
+    out.push_u16_be(VERSION_V5)
+    out.push_u16_be(n.to_u16())
+    out.push_u32_be(header.sys_uptime)
+    out.push_u32_be(header.unix_secs)
+    out.push_u32_be(header.unix_nsecs)
+    out.push_u32_be(header.flow_sequence)
+    out.push_byte(header.engine_type)
+    out.push_byte(header.engine_id)
+    out.push_u16_be(header.sampling_interval)
+
+    let i: u64 = 0u64
+    while i < n {
+        let f: V5Flow = flows[i]
+        f.src_addr.write_into(mut out)
+        f.dst_addr.write_into(mut out)
+        f.next_hop.write_into(mut out)
+        out.push_u16_be(f.input)
+        out.push_u16_be(f.output)
+        out.push_u32_be(f.d_pkts)
+        out.push_u32_be(f.d_octets)
+        out.push_u32_be(f.first)
+        out.push_u32_be(f.last)
+        out.push_u16_be(f.src_port)
+        out.push_u16_be(f.dst_port)
+        out.push_byte(f.pad1)
+        out.push_byte(f.tcp_flags)
+        out.push_byte(f.protocol)
+        out.push_byte(f.tos)
+        out.push_u16_be(f.src_as)
+        out.push_u16_be(f.dst_as)
+        out.push_byte(f.src_mask)
+        out.push_byte(f.dst_mask)
+        out.push_u16_be(f.pad2)
+        i += 1u64
+    }
+}
+
+/// Encode a `V5Packet` into its canonical wire byte vector.
+pub fn encode_v5(pkt: V5Packet) -> Vec<u8> fails { NetflowError } {
+    let cap: u64 = V5_HEADER_LEN + pkt.flows.len() * V5_RECORD_LEN
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_v5_into(mut out, pkt.header, pkt.flows.view_of())?
+    std.bytes.Bytes.into_vec(move out)
+}

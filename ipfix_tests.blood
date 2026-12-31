@@ -1,0 +1,366 @@
+/// Tests for IPFIX (RFC 7011): Template Sets, Options Template Sets, Enterprise IEs (0x8000),
+/// Variable-Length IEs (0xFFFF short <255 and long 0xFF+u16), Template Withdrawal,
+/// domain isolation, anti-DoS eviction, and wire round-trip encoding.
+namespace netflow_ipfix
+
+test "ipfix_iana_ipv4_and_ipv6_templates_and_data" {
+    let tpl_v4: IpfixTemplate = IpfixTemplate.new(256u16, [
+        IpfixFieldSpec.iana(1u16, 8u16),  // octetDeltaCount (u64)
+        IpfixFieldSpec.iana(2u16, 8u16),  // packetDeltaCount (u64)
+        IpfixFieldSpec.iana(8u16, 4u16),  // sourceIPv4Address
+        IpfixFieldSpec.iana(12u16, 4u16), // destinationIPv4Address
+        IpfixFieldSpec.iana(7u16, 2u16),  // sourceTransportPort
+        IpfixFieldSpec.iana(11u16, 2u16), // destinationTransportPort
+        IpfixFieldSpec.iana(4u16, 1u16),  // protocolIdentifier
+        IpfixFieldSpec.iana(6u16, 2u16),  // tcpControlBits (RFC 7011 2-byte)
+        IpfixFieldSpec.iana(16u16, 4u16), // bgpSourceAsNumber
+        IpfixFieldSpec.iana(17u16, 4u16), // bgpDestinationAsNumber
+    ]) // 39 bytes per record
+    assert !tpl_v4.has_varlen
+    assert tpl_v4.min_record_length == 39u64
+
+    let rec: IpfixDataRecord = IpfixDataRecord {
+        fields: [
+            IpfixFieldEntry { field_id: 1u16, enterprise_number: .None, field_length: 8u16, ie: .InBytes, value: .U64(1_234_567_890u64) },
+            IpfixFieldEntry { field_id: 2u16, enterprise_number: .None, field_length: 8u16, ie: .InPkts, value: .U64(98_765u64) },
+            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 10u8, 1u8, 5u8)) },
+            IpfixFieldEntry { field_id: 12u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4DstAddr, value: .Ipv4(Ipv4Addr.new(93u8, 184u8, 216u8, 34u8)) },
+            IpfixFieldEntry { field_id: 7u16, enterprise_number: .None, field_length: 2u16, ie: .L4SrcPort, value: .U16(49152u16) },
+            IpfixFieldEntry { field_id: 11u16, enterprise_number: .None, field_length: 2u16, ie: .L4DstPort, value: .U16(443u16) },
+            IpfixFieldEntry { field_id: 4u16, enterprise_number: .None, field_length: 1u16, ie: .Protocol, value: .U8(6u8) },
+            IpfixFieldEntry { field_id: 6u16, enterprise_number: .None, field_length: 2u16, ie: .TcpFlags, value: .U16(0x001Au16) },
+            IpfixFieldEntry { field_id: 16u16, enterprise_number: .None, field_length: 4u16, ie: .SrcAs, value: .U32(65010u32) },
+            IpfixFieldEntry { field_id: 17u16, enterprise_number: .None, field_length: 4u16, ie: .DstAs, value: .U32(15133u32) },
+        ],
+    }
+
+    let pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader {
+            version: VERSION_IPFIX,
+            length: 0u16,
+            export_time: 1_700_005_000u32,
+            sequence_number: 10u32,
+            observation_domain_id: 42u32,
+        },
+        sets: [
+            .Template { templates: [tpl_v4], withdrawn_ids: [] },
+            .Data { template_id: 256u16, records: [rec], padding_len: 0u16 },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_ipfix(pkt, true)?
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+    let dec: IpfixPacket = parse_ipfix(wire.view_of(), mut cache)?
+    assert dec.header.version == VERSION_IPFIX
+    assert dec.header.length.to_u64() == wire.len()
+    assert dec.header.observation_domain_id == 42u32
+    assert cache.len() == 1u64
+
+    match dec.sets[1] {
+        .Data { template_id, records, padding_len } => {
+            assert template_id == 256u16
+            assert padding_len == 1u16 // 39 + 1 = 40 (32-bit aligned)
+            assert records.len() == 1u64
+            assert records[0].fields[0].value == .U64(1_234_567_890u64)
+            assert records[0].fields[7].value == .U16(0x001Au16)
+            assert records[0].fields[9].value == .U32(15133u32)
+        },
+        _ => assert false,
+    }
+    assert encode_ipfix(dec, true)? == wire
+}
+
+test "ipfix_enterprise_information_elements" {
+    let tpl: IpfixTemplate = IpfixTemplate.new(300u16, [
+        IpfixFieldSpec.iana(8u16, 4u16),                       // sourceIPv4Address
+        IpfixFieldSpec.enterprise(101u16, 4u16, 9u32),         // Cisco PEN=9, field 101
+        IpfixFieldSpec.enterprise(202u16, 2u16, 6871u32),      // YAF PEN=6871, field 202
+        IpfixFieldSpec.enterprise(303u16, 3u16, 32473u32),     // Documentation PEN=32473, field 303
+    ])
+    let rec: IpfixDataRecord = IpfixDataRecord {
+        fields: [
+            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 9u8)) },
+            IpfixFieldEntry { field_id: 101u16, enterprise_number: .Some(9u32), field_length: 4u16, ie: .Enterprise { enterprise_number: 9u32, field_id: 101u16 }, value: .Bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) },
+            IpfixFieldEntry { field_id: 202u16, enterprise_number: .Some(6871u32), field_length: 2u16, ie: .Enterprise { enterprise_number: 6871u32, field_id: 202u16 }, value: .Bytes([0xCAu8, 0xFEu8]) },
+            IpfixFieldEntry { field_id: 303u16, enterprise_number: .Some(32473u32), field_length: 3u16, ie: .Enterprise { enterprise_number: 32473u32, field_id: 303u16 }, value: .Bytes([1u8, 2u8, 3u8]) },
+        ],
+    }
+    let pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 100u32, sequence_number: 1u32, observation_domain_id: 99u32 },
+        sets: [
+            .Template { templates: [tpl], withdrawn_ids: [] },
+            .Data { template_id: 300u16, records: [rec], padding_len: 0u16 },
+        ],
+    }
+    let wire: Vec<u8> = encode_ipfix(pkt, true)?
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+    let dec: IpfixPacket = parse_ipfix(wire.view_of(), mut cache)?
+    match dec.sets[0] {
+        .Template { templates, .. } => {
+            assert templates.len() == 1u64
+            assert templates[0].fields[0].enterprise_number.is_none()
+            assert templates[0].fields[1].enterprise_number == .Some(9u32)
+            assert templates[0].fields[1].field_id == 101u16
+            assert templates[0].fields[2].enterprise_number == .Some(6871u32)
+            assert templates[0].fields[3].enterprise_number == .Some(32473u32)
+        },
+        _ => assert false,
+    }
+    match dec.sets[1] {
+        .Data { records, .. } => {
+            assert records.len() == 1u64
+            assert records[0].fields[1].ie == .Enterprise { enterprise_number: 9u32, field_id: 101u16 }
+            assert records[0].fields[1].value == .Bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+            assert records[0].fields[2].value == .Bytes([0xCAu8, 0xFEu8])
+            assert records[0].fields[3].value == .Bytes([1u8, 2u8, 3u8])
+        },
+        _ => assert false,
+    }
+    assert encode_ipfix(dec, true)? == wire
+}
+
+test "ipfix_variable_length_short_and_long_encoding" {
+    let tpl: IpfixTemplate = IpfixTemplate.new(400u16, [
+        IpfixFieldSpec.iana(8u16, 4u16),                         // sourceIPv4Address (4 bytes)
+        IpfixFieldSpec.iana(82u16, IPFIX_VARLEN_SENTINEL),       // interfaceName (0xFFFF varlen)
+        IpfixFieldSpec.iana(96u16, IPFIX_VARLEN_SENTINEL),       // applicationName (0xFFFF varlen)
+    ])
+    assert tpl.has_varlen
+    assert tpl.min_record_length == 6u64 // 4 + 1 + 1
+
+    // Record 0: short (< 255) varlen fields ("eth0", "")
+    let r0: IpfixDataRecord = IpfixDataRecord {
+        fields: [
+            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)) },
+            IpfixFieldEntry { field_id: 82u16, enterprise_number: .None, field_length: IPFIX_VARLEN_SENTINEL, ie: .IfName, value: .Bytes([101u8, 116u8, 104u8, 48u8]) },
+            IpfixFieldEntry { field_id: 96u16, enterprise_number: .None, field_length: IPFIX_VARLEN_SENTINEL, ie: .ApplicationName, value: .Bytes([]) },
+        ],
+    }
+
+    // Record 1: long (>= 255 -> 0xFF + u16_be) payload of 300 bytes!
+    let long_name: Vec<u8> = Vec.with_capacity<u8>(300u64)
+    let k: u64 = 0u64
+    while k < 300u64 {
+        long_name.push((65u64 + (k % 26u64)).to_u8())
+        k += 1u64
+    }
+    let r1: IpfixDataRecord = IpfixDataRecord {
+        fields: [
+            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)) },
+            IpfixFieldEntry { field_id: 82u16, enterprise_number: .None, field_length: IPFIX_VARLEN_SENTINEL, ie: .IfName, value: .Bytes([108u8, 111u8]) },
+            IpfixFieldEntry { field_id: 96u16, enterprise_number: .None, field_length: IPFIX_VARLEN_SENTINEL, ie: .ApplicationName, value: .Bytes(long_name.clone()) },
+        ],
+    }
+
+    let pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 500u32, sequence_number: 2u32, observation_domain_id: 7u32 },
+        sets: [
+            .Template { templates: [tpl], withdrawn_ids: [] },
+            .Data { template_id: 400u16, records: [r0, r1], padding_len: 0u16 },
+        ],
+    }
+    let wire: Vec<u8> = encode_ipfix(pkt, true)?
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+    let dec: IpfixPacket = parse_ipfix(wire.view_of(), mut cache)?
+    match dec.sets[1] {
+        .Data { records, .. } => {
+            assert records.len() == 2u64
+            assert records[0].fields[1].value == .Bytes([101u8, 116u8, 104u8, 48u8])
+            assert records[0].fields[2].value == .Bytes([])
+            assert records[1].fields[1].value == .Bytes([108u8, 111u8])
+            assert records[1].fields[2].value == .Bytes(long_name)
+        },
+        _ => assert false,
+    }
+    assert encode_ipfix(dec, true)? == wire
+}
+
+test "ipfix_options_template_and_withdrawal" {
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+
+    let otpl: IpfixOptionsTemplate = IpfixOptionsTemplate.new(350u16, 1u16, [
+        IpfixFieldSpec.iana(149u16, 4u16), // Scope: observationDomainId
+        IpfixFieldSpec.iana(41u16, 8u16),  // Option: exportedMessageTotalCount
+    ])
+    let orec: IpfixDataRecord = IpfixDataRecord {
+        fields: [
+            IpfixFieldEntry { field_id: 149u16, enterprise_number: .None, field_length: 4u16, ie: .ObservationDomainId, value: .U32(55u32) },
+            IpfixFieldEntry { field_id: 41u16, enterprise_number: .None, field_length: 8u16, ie: .TotalPktsExp, value: .U64(12_345u64) },
+        ],
+    }
+    let pkt1: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 10u32, sequence_number: 1u32, observation_domain_id: 55u32 },
+        sets: [
+            .OptionsTemplate { templates: [otpl], withdrawn_ids: [] },
+            .OptionsData { template_id: 350u16, scope_field_count: 1u16, records: [orec], padding_len: 0u16 },
+        ],
+    }
+    let dec1: IpfixPacket = parse_ipfix(encode_ipfix(pkt1, true)?.view_of(), mut cache)?
+    assert cache.options_len() == 1u64
+    match dec1.sets[1] {
+        .OptionsData { template_id, scope_field_count, records, .. } => {
+            assert template_id == 350u16
+            assert scope_field_count == 1u16
+            assert records.len() == 1u64
+            assert records[0].fields[1].value == .U64(12_345u64)
+        },
+        _ => assert false,
+    }
+
+    // Withdraw options template 350
+    let w_pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 11u32, sequence_number: 2u32, observation_domain_id: 55u32 },
+        sets: [.OptionsTemplate { templates: [], withdrawn_ids: [350u16] }],
+    }
+    let dec_w: IpfixPacket = parse_ipfix(encode_ipfix(w_pkt, true)?.view_of(), mut cache)?
+    assert cache.options_len() == 0u64
+    match dec_w.sets[0] {
+        .OptionsTemplate { withdrawn_ids, .. } => assert withdrawn_ids == [350u16],
+        _ => assert false,
+    }
+
+    // Domain-scoped all-template withdrawal preserves other observation domains
+    let tpl_a: IpfixTemplate = IpfixTemplate.new(256u16, [IpfixFieldSpec.iana(1u16, 4u16)])
+    let tpl_b: IpfixTemplate = IpfixTemplate.new(257u16, [IpfixFieldSpec.iana(2u16, 4u16)])
+    cache.insert_template(10u32, tpl_a.clone())
+    cache.insert_template(10u32, tpl_b.clone())
+    cache.insert_template(20u32, tpl_a)
+    assert cache.len() == 3u64
+
+    let w_all: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 12u32, sequence_number: 3u32, observation_domain_id: 10u32 },
+        sets: [.Template { templates: [], withdrawn_ids: [IPFIX_TEMPLATE_SET_ID] }],
+    }
+    let _ = parse_ipfix(encode_ipfix(w_all, true)?.view_of(), mut cache)?
+    assert cache.len() == 1u64
+    assert cache.get_template_view(10u32, 256u16).is_none()
+    assert cache.get_template_view(20u32, 256u16).is_some()
+}
+
+test "ipfix_validation_errors" {
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+    // Header length < 16
+    let bad_hdr: Vec<u8> = [0u8, 10u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try parse_ipfix(bad_hdr.view_of(), mut cache)) is .Err(.InvalidHeader { .. })
+
+    // Header length > data.len()
+    let trunc_hdr: Vec<u8> = [0u8, 10u8, 0u8, 40u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try parse_ipfix(trunc_hdr.view_of(), mut cache)) is .Err(.UnexpectedEof { .. })
+
+    // Varlen 0xFF truncated
+    assert (try decode_varlen([255u8, 1u8], 0u64)) is .Err(.InvalidVarLen { .. })
+
+    // Valid varlen 0xFF + 0x0100 == 256
+    let (vl, next_pos) = decode_varlen([255u8, 1u8, 0u8, 99u8], 0u64)?
+    assert vl == 256u64
+    assert next_pos == 3u64
+
+    // Truncated enterprise number (bit 0x8000 set without trailing 4-byte PEN)
+    let trunc_pen: Vec<u8> = [
+        0u8, 10u8, 0u8, 28u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 2u8, 0u8, 12u8, // Template Set len=12 (body=8)
+        1u8, 0u8, 0u8, 1u8,  // template_id=256, field_count=1
+        0x80u8, 0x01u8, 0u8, 4u8, // enterprise bit set, missing 4-byte PEN!
+    ]
+    assert (try parse_ipfix(trunc_pen.view_of(), mut cache)) is .Err(.UnexpectedEof { .. })
+
+    // Options template with scope_field_count == 0 rejected per RFC 7011
+    let bad_scope: Vec<u8> = [
+        0u8, 10u8, 0u8, 30u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 3u8, 0u8, 14u8, // Options Template Set len=14 (body=10)
+        1u8, 0u8, 0u8, 1u8, 0u8, 0u8, // template_id=256, field_count=1, scope_field_count=0!
+        0u8, 1u8, 0u8, 4u8,
+    ]
+    assert (try parse_ipfix(bad_scope.view_of(), mut cache)) is .Err(.InvalidTemplate { .. })
+}
+
+test "ipfix_template_cache_eviction_and_domain_isolation" {
+    let cache: IpfixTemplateCache = IpfixTemplateCache.with_limit(2u64)
+    cache.insert_template(1u32, IpfixTemplate.new(256u16, [IpfixFieldSpec.iana(1u16, 4u16)]))
+    cache.insert_template(2u32, IpfixTemplate.new(256u16, [IpfixFieldSpec.iana(2u16, 8u16)]))
+    assert cache.len() == 2u64
+    // Domain 1 vs Domain 2 same template_id=256 have distinct record lengths
+    assert cache.get_template_view(1u32, 256u16).is_some()
+    assert cache.get_template_view(2u32, 256u16).is_some()
+    if cache.get_template_view(1u32, 256u16) is .Some(t1) {
+        assert t1.min_record_length == 4u64
+    }
+    if cache.get_template_view(2u32, 256u16) is .Some(t2) {
+        assert t2.min_record_length == 8u64
+    }
+
+    // Inserting 3rd template evicts slot 0 (domain 1, tid 256)
+    cache.insert_template(3u32, IpfixTemplate.new(256u16, [IpfixFieldSpec.iana(8u16, 4u16)]))
+    assert cache.len() == 2u64
+    assert cache.get_template_view(1u32, 256u16).is_none()
+    assert cache.get_template_view(2u32, 256u16).is_some()
+    assert cache.get_template_view(3u32, 256u16).is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_ipfix_data_zero_alloc(wire: [u8], mut cache: IpfixTemplateCache) -> u64 fails { NetflowError } {
+    let it: IpfixSetIter = IpfixSetIter.new(wire, 16u64)?
+    let dom: u32 = it.header().observation_domain_id
+    let sum: u64 = 0u64
+    while true {
+        let .Some(s) = it.next()? else { break }
+        if s.set_id >= MIN_TEMPLATE_ID {
+            if cache.lookup_data_slot(dom, s.set_id) is .Some(slot) {
+                let compiled: [CompiledField] = cache.compiled_at(slot)
+                let rec_len: u64 = cache.min_record_length_at(slot)
+                let pos: u64 = 0u64
+                while s.body.len() - pos >= rec_len {
+                    let off: u64 = pos
+                    let i: u64 = 0u64
+                    while i < compiled.len() {
+                        let cf: CompiledField = compiled[i]
+                        let fl: u64 = cf.field_length.to_u64()
+                        let v: FieldValueView = decode_field_view_by_type(cf.data_type, s.body[off..off + fl])
+                        if cf.field_id == 1u16 {
+                            if v.as_u64() is .Some(n) { sum += n }
+                        }
+                        off += fl
+                        i += 1u64
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+    }
+    sum
+}
+
+test "ipfix_streaming_data_decode_zero_heap_allocs" {
+    let cache: IpfixTemplateCache = IpfixTemplateCache.new()
+    let tpl: IpfixTemplate = IpfixTemplate.new(256u16, [
+        IpfixFieldSpec.iana(1u16, 8u16),
+        IpfixFieldSpec.iana(8u16, 4u16),
+    ])
+    cache.insert_template(100u32, move tpl)
+    let pkt: IpfixPacket = IpfixPacket {
+        header: IpfixHeader { version: VERSION_IPFIX, length: 0u16, export_time: 1u32, sequence_number: 1u32, observation_domain_id: 100u32 },
+        sets: [
+            .Data {
+                template_id: 256u16,
+                records: [
+                    IpfixDataRecord {
+                        fields: [
+                            IpfixFieldEntry { field_id: 1u16, enterprise_number: .None, field_length: 8u16, ie: .InBytes, value: .U64(10_000u64) },
+                            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)) },
+                        ],
+                    },
+                    IpfixDataRecord {
+                        fields: [
+                            IpfixFieldEntry { field_id: 1u16, enterprise_number: .None, field_length: 8u16, ie: .InBytes, value: .U64(25_000u64) },
+                            IpfixFieldEntry { field_id: 8u16, enterprise_number: .None, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let wire: Vec<u8> = encode_ipfix(pkt, true)?
+    let total: u64 = stream_ipfix_data_zero_alloc(wire.view_of(), mut cache)?
+    assert total == 35_000u64
+}

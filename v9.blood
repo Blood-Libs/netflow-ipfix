@@ -1,0 +1,983 @@
+/// Cisco NetFlow Version 9 (RFC 3954) parser, stateful template cache,
+/// zero-copy streaming cursors, and binary encoder.
+///
+/// Supports:
+/// - 20-byte header (`version=9`, `count`, `sys_uptime`, `unix_secs`, `sequence_number`, `source_id`)
+/// - Template FlowSets (`id=0`), Options Template FlowSets (`id=1`), and Data FlowSets (`id >= 256`)
+/// - 32-bit padding alignment handling in Template, Options Template, and Data FlowSets
+/// - Stateful `V9TemplateCache` keyed by `(source_id, template_id)` with anti-DoS eviction and 1-slot hot cache
+namespace netflow_ipfix
+
+// ---------------------------------------------------------------------------
+// NetFlow v9 wire types
+// ---------------------------------------------------------------------------
+
+/// NetFlow v9 20-byte packet header (RFC 3954 Section 5.1).
+@derive(Copy, Eq, Show)
+pub struct V9Header {
+    pub version: u16
+    pub count: u16
+    pub sys_uptime: u32
+    pub unix_secs: u32
+    pub sequence_number: u32
+    pub source_id: u32
+}
+
+/// NetFlow v9 field specifier inside a Template or Options Template (`4 bytes` on wire).
+@derive(Copy, Eq, Hash, Show)
+pub struct V9FieldSpec {
+    pub field_type: u16
+    pub field_length: u16
+}
+
+/// Construct a `V9FieldSpec`.
+@inline(always)
+pub fn V9FieldSpec.new(field_type: u16, field_length: u16) -> V9FieldSpec {
+    V9FieldSpec { field_type, field_length }
+}
+
+/// Classify this field specifier as a typed `InformationElement`.
+@inline(always)
+pub fn V9FieldSpec.ie(spec: V9FieldSpec) -> InformationElement {
+    InformationElement.from_id(spec.field_type)
+}
+
+/// Precompiled field metadata stored inside template caches for hot-path decoding.
+@derive(Copy, Eq, Show)
+pub struct CompiledField {
+    pub field_id: u16
+    pub field_length: u16
+    pub enterprise_number: Option<u32>
+    pub ie: InformationElement
+    pub data_type: FieldDataType
+    pub is_varlen: bool
+}
+
+/// RFC 3954 Options Template scope field types.
+@derive(Copy, Eq, Hash, Show)
+pub enum V9ScopeType {
+    System
+    Interface
+    LineCard
+    Cache
+    Template
+    Unknown(u16)
+}
+
+/// Decode a numeric v9 scope type (`1..=5` per RFC 3954 Section 6.1).
+@inline(always)
+pub fn V9ScopeType.from_u16(raw: u16) -> V9ScopeType {
+    match raw {
+        1u16 => .System,
+        2u16 => .Interface,
+        3u16 => .LineCard,
+        4u16 => .Cache,
+        5u16 => .Template,
+        _ => .Unknown(raw),
+    }
+}
+
+/// Encode a `V9ScopeType` back to its numeric wire value.
+@inline(always)
+pub fn V9ScopeType.to_u16(s: V9ScopeType) -> u16 {
+    match s {
+        .System => 1u16,
+        .Interface => 2u16,
+        .LineCard => 3u16,
+        .Cache => 4u16,
+        .Template => 5u16,
+        .Unknown(raw) => raw,
+    }
+}
+
+/// NetFlow v9 Data Template record (RFC 3954 Section 5.2).
+@derive(Eq, Show)
+pub struct V9Template {
+    pub template_id: u16
+    pub fields: Vec<V9FieldSpec>
+    pub record_length: u64
+}
+
+/// Build a `V9Template` computing `record_length` from `fields`.
+pub fn V9Template.new(template_id: u16, move fields: Vec<V9FieldSpec>) -> V9Template {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        total += fields[i].field_length.to_u64()
+        i += 1u64
+    }
+    V9Template { template_id, fields, record_length: total }
+}
+
+/// NetFlow v9 Options Template record (RFC 3954 Section 6.1).
+@derive(Eq, Show)
+pub struct V9OptionsTemplate {
+    pub template_id: u16
+    pub scope_fields: Vec<V9FieldSpec>
+    pub option_fields: Vec<V9FieldSpec>
+    pub record_length: u64
+}
+
+/// Build a `V9OptionsTemplate` computing `record_length` from scope and option fields.
+pub fn V9OptionsTemplate.new(
+    template_id: u16,
+    move scope_fields: Vec<V9FieldSpec>,
+    move option_fields: Vec<V9FieldSpec>,
+) -> V9OptionsTemplate {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < scope_fields.len() {
+        total += scope_fields[i].field_length.to_u64()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < option_fields.len() {
+        total += option_fields[j].field_length.to_u64()
+        j += 1u64
+    }
+    V9OptionsTemplate { template_id, scope_fields, option_fields, record_length: total }
+}
+
+/// Decoded field entry inside a NetFlow v9 Data or Options Data record.
+@derive(Eq, Show)
+pub struct V9FieldEntry {
+    pub field_type: u16
+    pub field_length: u16
+    pub ie: InformationElement
+    pub value: FieldValue
+}
+
+/// Decoded scope entry inside a NetFlow v9 Options Data record.
+@derive(Eq, Show)
+pub struct V9ScopeEntry {
+    pub scope_type: V9ScopeType
+    pub field_length: u16
+    pub value: Vec<u8>
+}
+
+/// Decoded NetFlow v9 Data FlowSet record.
+@derive(Eq, Show)
+pub struct V9DataRecord {
+    pub fields: Vec<V9FieldEntry>
+}
+
+/// Decoded NetFlow v9 Options Data FlowSet record.
+@derive(Eq, Show)
+pub struct V9OptionsRecord {
+    pub scopes: Vec<V9ScopeEntry>
+    pub options: Vec<V9FieldEntry>
+}
+
+/// Decoded NetFlow v9 FlowSet body.
+@derive(Eq, Show)
+pub enum V9FlowSet {
+    /// FlowSet ID 0: one or more Data Template definitions.
+    Template(Vec<V9Template>)
+    /// FlowSet ID 1: one or more Options Template definitions.
+    OptionsTemplate(Vec<V9OptionsTemplate>)
+    /// FlowSet ID >= 256 decoded using a cached Data Template.
+    Data { template_id: u16, records: Vec<V9DataRecord>, padding_len: u16 }
+    /// FlowSet ID >= 256 decoded using a cached Options Template.
+    OptionsData { template_id: u16, records: Vec<V9OptionsRecord>, padding_len: u16 }
+    /// FlowSet ID >= 256 whose template has not yet been received.
+    NoTemplate { template_id: u16, raw_data: Vec<u8> }
+    /// Reserved FlowSet ID (`2..=255`).
+    Reserved { flowset_id: u16, raw_data: Vec<u8> }
+}
+
+/// Complete decoded NetFlow v9 export packet.
+@derive(Eq, Show)
+pub struct V9Packet {
+    pub header: V9Header
+    pub flowsets: Vec<V9FlowSet>
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy streaming FlowSet iterator & Data record cursor
+// ---------------------------------------------------------------------------
+
+/// Zero-copy raw FlowSet slice yielded by `V9FlowSetIter`.
+@derive(Copy)
+pub struct V9RawFlowSet {
+    pub flowset_id: u16
+    pub length: u16
+    pub body: [u8]
+}
+
+/// Zero-copy iterator over FlowSets in a NetFlow v9 packet (`@derive(Copy)`).
+@derive(Copy)
+pub struct V9FlowSetIter {
+    priv data: [u8]
+    priv header: V9Header
+    priv offset: u64
+    priv sets_seen: u64
+    priv max_sets: u64
+}
+
+/// Parse the 20-byte NetFlow v9 header and initialize a zero-copy `V9FlowSetIter`.
+@inline(always)
+pub fn V9FlowSetIter.new(data: [u8], max_sets: u64) -> V9FlowSetIter fails { NetflowError } {
+    if data.len() < V9_HEADER_LEN {
+        fail .UnexpectedEof { offset: 0u64, needed: V9_HEADER_LEN }
+    }
+    let version: u16 = std.bytes.load_u16_be(data, 0u64)
+    if version != VERSION_V9 {
+        fail .UnsupportedVersion { version, offset: 0u64 }
+    }
+    let header: V9Header = V9Header {
+        version,
+        count: std.bytes.load_u16_be(data, 2u64),
+        sys_uptime: std.bytes.load_u32_be(data, 4u64),
+        unix_secs: std.bytes.load_u32_be(data, 8u64),
+        sequence_number: std.bytes.load_u32_be(data, 12u64),
+        source_id: std.bytes.load_u32_be(data, 16u64),
+    }
+    V9FlowSetIter {
+        data,
+        header,
+        offset: V9_HEADER_LEN,
+        sets_seen: 0u64,
+        max_sets,
+    }
+}
+
+/// Return the parsed NetFlow v9 packet header.
+@inline(always)
+pub fn V9FlowSetIter.header(it: V9FlowSetIter) -> V9Header {
+    it.header
+}
+
+/// Return the next zero-copy `V9RawFlowSet`, or `.None` at end of packet.
+@inline(always)
+pub fn V9FlowSetIter.next(mut it: V9FlowSetIter) -> Option<V9RawFlowSet> fails { NetflowError } {
+    let off: u64 = it.offset
+    let total: u64 = it.data.len()
+    if off >= total {
+        return .None
+    }
+    if total - off < 4u64 {
+        fail .UnexpectedEof { offset: off, needed: 4u64 }
+    }
+    if it.sets_seen >= it.max_sets {
+        fail .LimitExceeded { what: "v9 flowsets per packet", limit: it.max_sets }
+    }
+    let flowset_id: u16 = std.bytes.load_u16_be(it.data, off)
+    let length: u16 = std.bytes.load_u16_be(it.data, off + 2u64)
+    let len_u64: u64 = length.to_u64()
+    if len_u64 < 4u64 || len_u64 > total - off {
+        fail .InvalidSetLength { set_id: flowset_id, length, offset: off }
+    }
+    let body: [u8] = it.data[off + 4u64..off + len_u64]
+    it.offset = off + len_u64
+    it.sets_seen += 1u64
+    .Some(V9RawFlowSet { flowset_id, length, body })
+}
+
+// ---------------------------------------------------------------------------
+// Stateful V9TemplateCache (keyed by (source_id, template_id), anti-DoS)
+// ---------------------------------------------------------------------------
+
+priv struct V9TemplateSlot {
+    pub key: u64
+    pub template: V9Template
+    pub compiled: Vec<CompiledField>
+}
+
+priv struct V9OptionsSlot {
+    pub key: u64
+    pub template: V9OptionsTemplate
+    pub compiled_options: Vec<CompiledField>
+}
+
+/// Stateful NetFlow v9 template cache indexed by `(source_id, template_id)` with
+/// HashDoS-resistant `std.SecureMap`, O(1) bounded eviction, and a 1-slot hot lookup cache.
+pub struct V9TemplateCache {
+    priv max_templates: u64
+    priv data_index: std.SecureMap<u64, u64>
+    priv data_slots: Vec<V9TemplateSlot>
+    priv data_evict_cursor: u64
+    priv has_last_data: bool
+    priv last_data_key: u64
+    priv last_data_slot: u64
+    priv opt_index: std.SecureMap<u64, u64>
+    priv opt_slots: Vec<V9OptionsSlot>
+    priv opt_evict_cursor: u64
+}
+
+/// Create a `V9TemplateCache` with default anti-DoS capacity (`1024`).
+pub fn V9TemplateCache.new() -> V9TemplateCache {
+    V9TemplateCache.with_key_and_limit(default_cache_sip_key(), DEFAULT_MAX_TEMPLATES)
+}
+
+/// Create a `V9TemplateCache` with an explicit maximum template count.
+pub fn V9TemplateCache.with_limit(max_templates: u64) -> V9TemplateCache {
+    V9TemplateCache.with_key_and_limit(default_cache_sip_key(), max_templates)
+}
+
+/// Create a `V9TemplateCache` with a custom SipHash key and anti-DoS capacity bound.
+pub fn V9TemplateCache.with_key_and_limit(key: std.crypto.SipKey, max_templates: u64) -> V9TemplateCache {
+    let cap: u64 = if max_templates == 0u64 { 1u64 } else { max_templates }
+    let init_cap: u64 = if cap < 64u64 { cap } else { 64u64 }
+    V9TemplateCache {
+        max_templates: cap,
+        data_index: std.SecureMap.with_key_and_capacity<u64, u64>(key, init_cap),
+        data_slots: Vec.with_capacity<V9TemplateSlot>(init_cap),
+        data_evict_cursor: 0u64,
+        has_last_data: false,
+        last_data_key: 0u64,
+        last_data_slot: 0u64,
+        opt_index: std.SecureMap.with_key_and_capacity<u64, u64>(key, 8u64),
+        opt_slots: Vec.with_capacity<V9OptionsSlot>(8u64),
+        opt_evict_cursor: 0u64,
+    }
+}
+
+/// Number of cached NetFlow v9 Data Templates.
+@inline(always)
+pub fn V9TemplateCache.len(c: V9TemplateCache) -> u64 {
+    c.data_index.len()
+}
+
+/// Number of cached NetFlow v9 Options Templates.
+@inline(always)
+pub fn V9TemplateCache.options_len(c: V9TemplateCache) -> u64 {
+    c.opt_index.len()
+}
+
+/// Clear all cached Data Templates and Options Templates.
+pub fn V9TemplateCache.clear(mut c: V9TemplateCache) {
+    c.data_index.clear()
+    c.data_slots.clear()
+    c.data_evict_cursor = 0u64
+    c.has_last_data = false
+    c.last_data_key = 0u64
+    c.last_data_slot = 0u64
+    c.opt_index.clear()
+    c.opt_slots.clear()
+    c.opt_evict_cursor = 0u64
+}
+
+priv fn compile_v9_fields(fields: [V9FieldSpec]) -> Vec<CompiledField> {
+    let n: u64 = fields.len()
+    let out: Vec<CompiledField> = Vec.with_capacity<CompiledField>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let f: V9FieldSpec = fields[i]
+        let ie: InformationElement = InformationElement.from_id(f.field_type)
+        out.push(CompiledField {
+            field_id: f.field_type,
+            field_length: f.field_length,
+            enterprise_number: .None,
+            ie,
+            data_type: ie.data_type(),
+            is_varlen: false,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Insert or replace a Data Template for `(source_id, template.template_id)`.
+pub fn V9TemplateCache.insert_template(mut c: V9TemplateCache, source_id: u32, move template: V9Template) {
+    let key: u64 = template_cache_key(source_id, template.template_id)
+    // Keep data and options caches disjoint for the same (source_id, template_id).
+    let _ = c.opt_index.remove(key)
+
+    let compiled: Vec<CompiledField> = compile_v9_fields(template.fields.view_of())
+    let entry: V9TemplateSlot = V9TemplateSlot { key, template, compiled }
+
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.data_slots[slot] = move entry
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+        return
+    }
+
+    if c.data_slots.len() < c.max_templates {
+        let slot: u64 = c.data_slots.len()
+        c.data_slots.push(move entry)
+        c.data_index.insert(key, slot)
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+    } else {
+        let slot: u64 = c.data_evict_cursor % c.max_templates
+        c.data_evict_cursor = (slot + 1u64) % c.max_templates
+        let old_key: u64 = c.data_slots[slot].key
+        let _ = c.data_index.remove(old_key)
+        c.data_slots[slot] = move entry
+        c.data_index.insert(key, slot)
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+    }
+}
+
+/// Insert or replace an Options Template for `(source_id, template.template_id)`.
+pub fn V9TemplateCache.insert_options_template(
+    mut c: V9TemplateCache,
+    source_id: u32,
+    move template: V9OptionsTemplate,
+) {
+    let key: u64 = template_cache_key(source_id, template.template_id)
+    // Keep data and options caches disjoint for the same (source_id, template_id).
+    let _ = c.data_index.remove(key)
+    if c.has_last_data && c.last_data_key == key {
+        c.has_last_data = false
+    }
+
+    let compiled_options: Vec<CompiledField> = compile_v9_fields(template.option_fields.view_of())
+    let entry: V9OptionsSlot = V9OptionsSlot { key, template, compiled_options }
+
+    if c.opt_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.opt_slots[slot] = move entry
+        return
+    }
+
+    if c.opt_slots.len() < c.max_templates {
+        let slot: u64 = c.opt_slots.len()
+        c.opt_slots.push(move entry)
+        c.opt_index.insert(key, slot)
+    } else {
+        let slot: u64 = c.opt_evict_cursor % c.max_templates
+        c.opt_evict_cursor = (slot + 1u64) % c.max_templates
+        let old_key: u64 = c.opt_slots[slot].key
+        let _ = c.opt_index.remove(old_key)
+        c.opt_slots[slot] = move entry
+        c.opt_index.insert(key, slot)
+    }
+}
+
+/// Lookup the internal Data Template slot for `(source_id, template_id)` updating the 1-slot hot cache.
+@inline(always)
+pub fn V9TemplateCache.lookup_data_slot(mut c: V9TemplateCache, source_id: u32, template_id: u16) -> Option<u64> {
+    let key: u64 = template_cache_key(source_id, template_id)
+    if c.has_last_data && c.last_data_key == key {
+        return .Some(c.last_data_slot)
+    }
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        c.has_last_data = true
+        c.last_data_key = key
+        c.last_data_slot = slot
+        .Some(slot)
+    } else {
+        .None
+    }
+}
+
+/// Borrow a cached Data Template by `(source_id, template_id)` without cloning.
+@inline(always)
+pub fn V9TemplateCache.get_template_view(c: V9TemplateCache, source_id: u32, template_id: u16) -> Option<view V9Template> {
+    let key: u64 = template_cache_key(source_id, template_id)
+    if c.has_last_data && c.last_data_key == key {
+        return .Some(c.data_slots[c.last_data_slot].template)
+    }
+    if c.data_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        .Some(c.data_slots[slot].template)
+    } else {
+        .None
+    }
+}
+
+/// Borrow a cached Options Template by `(source_id, template_id)` without cloning.
+@inline(always)
+pub fn V9TemplateCache.get_options_template_view(
+    c: V9TemplateCache,
+    source_id: u32,
+    template_id: u16,
+) -> Option<view V9OptionsTemplate> {
+    let key: u64 = template_cache_key(source_id, template_id)
+    if c.opt_index.get_view(key) is .Some(slot_view) {
+        let slot: u64 = slot_view
+        .Some(c.opt_slots[slot].template)
+    } else {
+        .None
+    }
+}
+
+/// Borrow precompiled field metadata for a slot returned by `lookup_data_slot`.
+@inline(always)
+pub fn V9TemplateCache.compiled_at(c: V9TemplateCache, slot: u64) -> [CompiledField] {
+    c.data_slots[slot].compiled.view_of()
+}
+
+/// Return the fixed record length in bytes for a slot returned by `lookup_data_slot`.
+@inline(always)
+pub fn V9TemplateCache.record_length_at(c: V9TemplateCache, slot: u64) -> u64 {
+    c.data_slots[slot].template.record_length
+}
+
+// ---------------------------------------------------------------------------
+// NetFlow v9 FlowSet parsers (Template, Options Template, Data, Options Data)
+// ---------------------------------------------------------------------------
+
+/// Parse a NetFlow v9 Template FlowSet body (`flowset_id == 0`) and insert templates into `cache`.
+pub fn parse_v9_template_flowset(
+    body: [u8],
+    source_id: u32,
+    mut cache: V9TemplateCache,
+    limits: ParserLimits,
+) -> Vec<V9Template> fails { NetflowError } {
+    let templates: Vec<V9Template> = []
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    // Trailing < 4 bytes in a Template FlowSet are 32-bit alignment padding per RFC 3954.
+    while n - pos >= 4u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_count: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        pos += 4u64
+        if template_id < MIN_TEMPLATE_ID {
+            fail .InvalidTemplate { template_id, reason: "v9 template_id must be >= 256" }
+        }
+        if field_count == 0u16 {
+            fail .InvalidTemplate { template_id, reason: "v9 template field_count must be > 0" }
+        }
+        let fc_u64: u64 = field_count.to_u64()
+        if fc_u64 > limits.max_fields_per_template {
+            fail .LimitExceeded { what: "v9 template fields", limit: limits.max_fields_per_template }
+        }
+        let spec_bytes: u64 = fc_u64 * 4u64
+        if n - pos < spec_bytes {
+            fail .UnexpectedEof { offset: pos, needed: spec_bytes }
+        }
+        let fields: Vec<V9FieldSpec> = Vec.with_capacity<V9FieldSpec>(fc_u64)
+        let rec_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < fc_u64 {
+            let ft: u16 = std.bytes.load_u16_be(body, pos)
+            let fl: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+            if fl == IPFIX_VARLEN_SENTINEL {
+                fail .InvalidTemplate { template_id, reason: "v9 does not allow variable-length 0xFFFF sentinel" }
+            }
+            fields.push(V9FieldSpec { field_type: ft, field_length: fl })
+            rec_len += fl.to_u64()
+            pos += 4u64
+            i += 1u64
+        }
+        if rec_len == 0u64 {
+            fail .InvalidTemplate { template_id, reason: "v9 template total record length is 0" }
+        }
+        let tpl: V9Template = V9Template { template_id, fields, record_length: rec_len }
+        cache.insert_template(source_id, tpl.clone())
+        templates.push(move tpl)
+    }
+    templates
+}
+
+/// Ingest a NetFlow v9 Template FlowSet body (`flowset_id == 0`) directly into `cache`
+/// without returning a cloned `Vec<V9Template>` (streaming / hot-path helper).
+pub fn ingest_v9_template_flowset(
+    body: [u8],
+    source_id: u32,
+    mut cache: V9TemplateCache,
+    limits: ParserLimits,
+) -> u64 fails { NetflowError } {
+    let inserted: u64 = 0u64
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while n - pos >= 4u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let field_count: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        pos += 4u64
+        if template_id < MIN_TEMPLATE_ID {
+            fail .InvalidTemplate { template_id, reason: "v9 template_id must be >= 256" }
+        }
+        if field_count == 0u16 {
+            fail .InvalidTemplate { template_id, reason: "v9 template field_count must be > 0" }
+        }
+        let fc_u64: u64 = field_count.to_u64()
+        if fc_u64 > limits.max_fields_per_template {
+            fail .LimitExceeded { what: "v9 template fields", limit: limits.max_fields_per_template }
+        }
+        let spec_bytes: u64 = fc_u64 * 4u64
+        if n - pos < spec_bytes {
+            fail .UnexpectedEof { offset: pos, needed: spec_bytes }
+        }
+        let fields: Vec<V9FieldSpec> = Vec.with_capacity<V9FieldSpec>(fc_u64)
+        let rec_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < fc_u64 {
+            let ft: u16 = std.bytes.load_u16_be(body, pos)
+            let fl: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+            if fl == IPFIX_VARLEN_SENTINEL {
+                fail .InvalidTemplate { template_id, reason: "v9 does not allow variable-length 0xFFFF sentinel" }
+            }
+            fields.push(V9FieldSpec { field_type: ft, field_length: fl })
+            rec_len += fl.to_u64()
+            pos += 4u64
+            i += 1u64
+        }
+        if rec_len == 0u64 {
+            fail .InvalidTemplate { template_id, reason: "v9 template total record length is 0" }
+        }
+        cache.insert_template(source_id, V9Template { template_id, fields, record_length: rec_len })
+        inserted += 1u64
+    }
+    inserted
+}
+
+/// Parse a NetFlow v9 Options Template FlowSet body (`flowset_id == 1`) and insert into `cache`.
+pub fn parse_v9_options_template_flowset(
+    body: [u8],
+    source_id: u32,
+    mut cache: V9TemplateCache,
+    limits: ParserLimits,
+) -> Vec<V9OptionsTemplate> fails { NetflowError } {
+    let templates: Vec<V9OptionsTemplate> = []
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    // RFC 3954 Section 6.1: each Options Template header is 6 bytes; trailing < 6 bytes is padding.
+    while n - pos >= 6u64 {
+        let template_id: u16 = std.bytes.load_u16_be(body, pos)
+        let scope_len_bytes: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+        let option_len_bytes: u16 = std.bytes.load_u16_be(body, pos + 4u64)
+        // All-zero padding block at the end of the FlowSet
+        if template_id == 0u16 && scope_len_bytes == 0u16 && option_len_bytes == 0u16 {
+            break
+        }
+        pos += 6u64
+        if template_id < MIN_TEMPLATE_ID {
+            fail .InvalidTemplate { template_id, reason: "v9 options template_id must be >= 256" }
+        }
+        if scope_len_bytes % 4u16 != 0u16 || option_len_bytes % 4u16 != 0u16 {
+            fail .InvalidTemplate { template_id, reason: "v9 options scope/option lengths must be multiples of 4" }
+        }
+        let scope_count: u64 = (scope_len_bytes / 4u16).to_u64()
+        let opt_count: u64 = (option_len_bytes / 4u16).to_u64()
+        if scope_count == 0u64 {
+            fail .InvalidTemplate { template_id, reason: "v9 options template must have at least one scope field" }
+        }
+        if scope_count + opt_count > limits.max_fields_per_template {
+            fail .LimitExceeded { what: "v9 options template fields", limit: limits.max_fields_per_template }
+        }
+        let need: u64 = scope_len_bytes.to_u64() + option_len_bytes.to_u64()
+        if n - pos < need {
+            fail .UnexpectedEof { offset: pos, needed: need }
+        }
+        let scope_fields: Vec<V9FieldSpec> = Vec.with_capacity<V9FieldSpec>(scope_count)
+        let option_fields: Vec<V9FieldSpec> = Vec.with_capacity<V9FieldSpec>(opt_count)
+        let rec_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < scope_count {
+            let ft: u16 = std.bytes.load_u16_be(body, pos)
+            let fl: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+            scope_fields.push(V9FieldSpec { field_type: ft, field_length: fl })
+            rec_len += fl.to_u64()
+            pos += 4u64
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < opt_count {
+            let ft: u16 = std.bytes.load_u16_be(body, pos)
+            let fl: u16 = std.bytes.load_u16_be(body, pos + 2u64)
+            option_fields.push(V9FieldSpec { field_type: ft, field_length: fl })
+            rec_len += fl.to_u64()
+            pos += 4u64
+            j += 1u64
+        }
+        if rec_len == 0u64 {
+            fail .InvalidTemplate { template_id, reason: "v9 options template total record length is 0" }
+        }
+        let tpl: V9OptionsTemplate = V9OptionsTemplate {
+            template_id,
+            scope_fields,
+            option_fields,
+            record_length: rec_len,
+        }
+        cache.insert_options_template(source_id, tpl.clone())
+        templates.push(move tpl)
+    }
+    templates
+}
+
+priv fn decode_v9_data_records(
+    body: [u8],
+    compiled: [CompiledField],
+    record_length: u64,
+    max_records: u64,
+) -> (Vec<V9DataRecord>, u16) fails { NetflowError } {
+    if record_length == 0u64 {
+        fail .InvalidTemplate { template_id: 0u16, reason: "zero-length v9 template record" }
+    }
+    let total: u64 = body.len()
+    let max_fit: u64 = total / record_length
+    if max_fit > max_records {
+        fail .LimitExceeded { what: "v9 data records per flowset", limit: max_records }
+    }
+    let records: Vec<V9DataRecord> = Vec.with_capacity<V9DataRecord>(max_fit)
+    let fc: u64 = compiled.len()
+    let pos: u64 = 0u64
+    let r: u64 = 0u64
+    while r < max_fit {
+        let fields: Vec<V9FieldEntry> = Vec.with_capacity<V9FieldEntry>(fc)
+        let f_idx: u64 = 0u64
+        while f_idx < fc {
+            let cf: CompiledField = compiled[f_idx]
+            let fl: u64 = cf.field_length.to_u64()
+            let val: FieldValue = decode_field_view_by_type(cf.data_type, body[pos..pos + fl]).to_owned()
+            fields.push(V9FieldEntry {
+                field_type: cf.field_id,
+                field_length: cf.field_length,
+                ie: cf.ie,
+                value: move val,
+            })
+            pos += fl
+            f_idx += 1u64
+        }
+        records.push(V9DataRecord { fields })
+        r += 1u64
+    }
+    let padding_len: u16 = (total - pos).to_u16()
+    (records, padding_len)
+}
+
+priv fn decode_v9_options_records(
+    body: [u8],
+    tpl: V9OptionsTemplate,
+    compiled_opts: [CompiledField],
+    max_records: u64,
+) -> (Vec<V9OptionsRecord>, u16) fails { NetflowError } {
+    let record_length: u64 = tpl.record_length
+    if record_length == 0u64 {
+        fail .InvalidTemplate { template_id: tpl.template_id, reason: "zero-length v9 options template record" }
+    }
+    let total: u64 = body.len()
+    let max_fit: u64 = total / record_length
+    if max_fit > max_records {
+        fail .LimitExceeded { what: "v9 options records per flowset", limit: max_records }
+    }
+    let records: Vec<V9OptionsRecord> = Vec.with_capacity<V9OptionsRecord>(max_fit)
+    let sc: u64 = tpl.scope_fields.len()
+    let oc: u64 = compiled_opts.len()
+    let pos: u64 = 0u64
+    let r: u64 = 0u64
+    while r < max_fit {
+        let scopes: Vec<V9ScopeEntry> = Vec.with_capacity<V9ScopeEntry>(sc)
+        let si: u64 = 0u64
+        while si < sc {
+            let sf: V9FieldSpec = tpl.scope_fields[si]
+            let fl: u64 = sf.field_length.to_u64()
+            scopes.push(V9ScopeEntry {
+                scope_type: V9ScopeType.from_u16(sf.field_type),
+                field_length: sf.field_length,
+                value: body[pos..pos + fl].to_vec(),
+            })
+            pos += fl
+            si += 1u64
+        }
+        let options: Vec<V9FieldEntry> = Vec.with_capacity<V9FieldEntry>(oc)
+        let oi: u64 = 0u64
+        while oi < oc {
+            let cf: CompiledField = compiled_opts[oi]
+            let fl: u64 = cf.field_length.to_u64()
+            let val: FieldValue = decode_field_view_by_type(cf.data_type, body[pos..pos + fl]).to_owned()
+            options.push(V9FieldEntry {
+                field_type: cf.field_id,
+                field_length: cf.field_length,
+                ie: cf.ie,
+                value: move val,
+            })
+            pos += fl
+            oi += 1u64
+        }
+        records.push(V9OptionsRecord { scopes, options })
+        r += 1u64
+    }
+    let padding_len: u16 = (total - pos).to_u16()
+    (records, padding_len)
+}
+
+/// Parse a complete NetFlow v9 packet using the stateful `V9TemplateCache` and `limits`.
+pub fn parse_v9_with_limits(
+    data: [u8],
+    mut cache: V9TemplateCache,
+    limits: ParserLimits,
+) -> V9Packet fails { NetflowError } {
+    let it: V9FlowSetIter = V9FlowSetIter.new(data, limits.max_sets_per_packet)?
+    let header: V9Header = it.header()
+    let flowsets: Vec<V9FlowSet> = []
+    while true {
+        let .Some(raw) = it.next()? else { break }
+        let fid: u16 = raw.flowset_id
+        if fid == V9_TEMPLATE_FLOWSET_ID {
+            let tpls: Vec<V9Template> = parse_v9_template_flowset(raw.body, header.source_id, mut cache, limits)?
+            flowsets.push(.Template(move tpls))
+        } else if fid == V9_OPTIONS_TEMPLATE_FLOWSET_ID {
+            let otpls: Vec<V9OptionsTemplate> =
+                parse_v9_options_template_flowset(raw.body, header.source_id, mut cache, limits)?
+            flowsets.push(.OptionsTemplate(move otpls))
+        } else if fid < MIN_TEMPLATE_ID {
+            flowsets.push(.Reserved { flowset_id: fid, raw_data: raw.body.to_vec() })
+        } else {
+            if cache.lookup_data_slot(header.source_id, fid) is .Some(slot) {
+                let compiled: [CompiledField] = cache.compiled_at(slot)
+                let rec_len: u64 = cache.record_length_at(slot)
+                let (records, padding_len) =
+                    decode_v9_data_records(raw.body, compiled, rec_len, limits.max_records_per_set)?
+                flowsets.push(.Data { template_id: fid, records, padding_len })
+            } else {
+                let key: u64 = template_cache_key(header.source_id, fid)
+                if cache.opt_index.get_view(key) is .Some(oslot_view) {
+                    let oslot: u64 = oslot_view
+                    let (records, padding_len) = decode_v9_options_records(
+                        raw.body,
+                        cache.opt_slots[oslot].template,
+                        cache.opt_slots[oslot].compiled_options.view_of(),
+                        limits.max_records_per_set,
+                    )?
+                    flowsets.push(.OptionsData { template_id: fid, records, padding_len })
+                } else {
+                    flowsets.push(.NoTemplate { template_id: fid, raw_data: raw.body.to_vec() })
+                }
+            }
+        }
+    }
+    V9Packet { header, flowsets }
+}
+
+/// Parse a complete NetFlow v9 packet using default anti-DoS limits.
+pub fn parse_v9(data: [u8], mut cache: V9TemplateCache) -> V9Packet fails { NetflowError } {
+    parse_v9_with_limits(data, mut cache, ParserLimits.default())?
+}
+
+// ---------------------------------------------------------------------------
+// NetFlow v9 binary encoder (RFC 3954)
+// ---------------------------------------------------------------------------
+
+priv fn push_flowset_with_padding(
+    mut out: std.bytes.Bytes,
+    flowset_id: u16,
+    body: [u8],
+    pad_to_32bit: bool,
+    extra_pad: u16,
+) fails { NetflowError } {
+    let pad: u64 = if extra_pad > 0u16 {
+        extra_pad.to_u64()
+    } else if pad_to_32bit {
+        let rem: u64 = (4u64 + body.len()) % 4u64
+        if rem == 0u64 { 0u64 } else { 4u64 - rem }
+    } else {
+        0u64
+    }
+    let total: u64 = 4u64 + body.len() + pad
+    if total > 65535u64 {
+        fail .EncodingError { reason: "v9 FlowSet length exceeds u16 maximum (65535)" }
+    }
+    out.push_u16_be(flowset_id)
+    out.push_u16_be(total.to_u16())
+    out.push_bytes(body)
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(0u8)
+        p += 1u64
+    }
+}
+
+/// Encode a `V9Packet` (Header + Template, Options Template, Data, and Options Data FlowSets).
+/// When `pad_to_32bit` is true, FlowSets without explicit `padding_len` are zero-padded to 4-byte boundaries.
+pub fn encode_v9(pkt: V9Packet, pad_to_32bit: bool) -> Vec<u8> fails { NetflowError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u16_be(VERSION_V9)
+    out.push_u16_be(pkt.header.count)
+    out.push_u32_be(pkt.header.sys_uptime)
+    out.push_u32_be(pkt.header.unix_secs)
+    out.push_u32_be(pkt.header.sequence_number)
+    out.push_u32_be(pkt.header.source_id)
+
+    let fs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let i: u64 = 0u64
+    while i < pkt.flowsets.len() {
+        fs_buf.clear()
+        match pkt.flowsets[i] {
+            .Template(tpls) => {
+                let t: u64 = 0u64
+                while t < tpls.len() {
+                    let tpl: view V9Template = tpls[t]
+                    fs_buf.push_u16_be(tpl.template_id)
+                    fs_buf.push_u16_be(tpl.fields.len().to_u16())
+                    let f: u64 = 0u64
+                    while f < tpl.fields.len() {
+                        let spec: V9FieldSpec = tpl.fields[f]
+                        fs_buf.push_u16_be(spec.field_type)
+                        fs_buf.push_u16_be(spec.field_length)
+                        f += 1u64
+                    }
+                    t += 1u64
+                }
+                push_flowset_with_padding(mut out, V9_TEMPLATE_FLOWSET_ID, fs_buf.view_of(), pad_to_32bit, 0u16)?
+            },
+            .OptionsTemplate(otpls) => {
+                let t: u64 = 0u64
+                while t < otpls.len() {
+                    let tpl: view V9OptionsTemplate = otpls[t]
+                    fs_buf.push_u16_be(tpl.template_id)
+                    fs_buf.push_u16_be((tpl.scope_fields.len() * 4u64).to_u16())
+                    fs_buf.push_u16_be((tpl.option_fields.len() * 4u64).to_u16())
+                    let s: u64 = 0u64
+                    while s < tpl.scope_fields.len() {
+                        let spec: V9FieldSpec = tpl.scope_fields[s]
+                        fs_buf.push_u16_be(spec.field_type)
+                        fs_buf.push_u16_be(spec.field_length)
+                        s += 1u64
+                    }
+                    let o: u64 = 0u64
+                    while o < tpl.option_fields.len() {
+                        let spec: V9FieldSpec = tpl.option_fields[o]
+                        fs_buf.push_u16_be(spec.field_type)
+                        fs_buf.push_u16_be(spec.field_length)
+                        o += 1u64
+                    }
+                    t += 1u64
+                }
+                push_flowset_with_padding(mut out, V9_OPTIONS_TEMPLATE_FLOWSET_ID, fs_buf.view_of(), pad_to_32bit, 0u16)?
+            },
+            .Data { template_id, records, padding_len } => {
+                let r: u64 = 0u64
+                while r < records.len() {
+                    let rec: view V9DataRecord = records[r]
+                    let f: u64 = 0u64
+                    while f < rec.fields.len() {
+                        let fe: view V9FieldEntry = rec.fields[f]
+                        encode_field_value(mut fs_buf, fe.value, fe.field_length)?
+                        f += 1u64
+                    }
+                    r += 1u64
+                }
+                push_flowset_with_padding(mut out, template_id, fs_buf.view_of(), pad_to_32bit, padding_len)?
+            },
+            .OptionsData { template_id, records, padding_len } => {
+                let r: u64 = 0u64
+                while r < records.len() {
+                    let rec: view V9OptionsRecord = records[r]
+                    let s: u64 = 0u64
+                    while s < rec.scopes.len() {
+                        let se: view V9ScopeEntry = rec.scopes[s]
+                        fs_buf.push_bytes(se.value.view_of())
+                        s += 1u64
+                    }
+                    let o: u64 = 0u64
+                    while o < rec.options.len() {
+                        let fe: view V9FieldEntry = rec.options[o]
+                        encode_field_value(mut fs_buf, fe.value, fe.field_length)?
+                        o += 1u64
+                    }
+                    r += 1u64
+                }
+                push_flowset_with_padding(mut out, template_id, fs_buf.view_of(), pad_to_32bit, padding_len)?
+            },
+            .NoTemplate { template_id, raw_data } => {
+                push_flowset_with_padding(mut out, template_id, raw_data.view_of(), false, 0u16)?
+            },
+            .Reserved { flowset_id, raw_data } => {
+                push_flowset_with_padding(mut out, flowset_id, raw_data.view_of(), false, 0u16)?
+            },
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

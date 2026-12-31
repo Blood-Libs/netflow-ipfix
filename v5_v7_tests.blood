@@ -1,0 +1,311 @@
+/// Unit tests and zero-allocation `@budget(max_heap_allocs: 0)` proofs for NetFlow v5 and v7.
+namespace netflow_ipfix
+
+priv fn sample_v5_packet() -> V5Packet {
+    let hdr: V5Header = V5Header {
+        version: VERSION_V5,
+        count: 2u16,
+        sys_uptime: 123_456_789u32,
+        unix_secs: 1_700_000_100u32,
+        unix_nsecs: 500_000_000u32,
+        flow_sequence: 42u32,
+        engine_type: 1u8,
+        engine_id: 2u8,
+        sampling_interval: 0x4064u16, // mode=1 (bits 15..14), rate=100 (bits 13..0)
+    }
+    let f0: V5Flow = V5Flow {
+        src_addr: Ipv4Addr.new(10u8, 0u8, 1u8, 10u8),
+        dst_addr: Ipv4Addr.new(192u8, 168u8, 1u8, 50u8),
+        next_hop: Ipv4Addr.new(10u8, 0u8, 1u8, 1u8),
+        input: 3u16,
+        output: 7u16,
+        d_pkts: 15u32,
+        d_octets: 21_400u32,
+        first: 123_450_000u32,
+        last: 123_456_500u32,
+        src_port: 54321u16,
+        dst_port: 443u16,
+        pad1: 0u8,
+        tcp_flags: 0x1Au8,
+        protocol: 6u8,
+        tos: 0x10u8,
+        src_as: 65001u16,
+        dst_as: 13335u16,
+        src_mask: 24u8,
+        dst_mask: 20u8,
+        pad2: 0u16,
+    }
+    let f1: V5Flow = V5Flow {
+        src_addr: Ipv4Addr.new(172u8, 16u8, 4u8, 9u8),
+        dst_addr: Ipv4Addr.new(8u8, 8u8, 8u8, 8u8),
+        next_hop: Ipv4Addr.new(172u8, 16u8, 4u8, 1u8),
+        input: 1u16,
+        output: 9u16,
+        d_pkts: 2u32,
+        d_octets: 148u32,
+        first: 123_455_100u32,
+        last: 123_455_200u32,
+        src_port: 51200u16,
+        dst_port: 53u16,
+        pad1: 0u8,
+        tcp_flags: 0u8,
+        protocol: 17u8,
+        tos: 0u8,
+        src_as: 64512u16,
+        dst_as: 15169u16,
+        src_mask: 16u8,
+        dst_mask: 24u8,
+        pad2: 0u16,
+    }
+    V5Packet { header: hdr, flows: [f0, f1] }
+}
+
+priv fn sample_v7_packet() -> V7Packet {
+    let hdr: V7Header = V7Header {
+        version: VERSION_V7,
+        count: 2u16,
+        sys_uptime: 987_654u32,
+        unix_secs: 1_700_000_200u32,
+        unix_nsecs: 123_456u32,
+        flow_sequence: 99u32,
+        reserved: 0u32,
+    }
+    let f0: V7Flow = V7Flow {
+        src_addr: Ipv4Addr.new(10u8, 1u8, 2u8, 3u8),
+        dst_addr: Ipv4Addr.new(10u8, 4u8, 5u8, 6u8),
+        next_hop: Ipv4Addr.unspecified(),
+        input: 0u16,
+        output: 12u16,
+        d_pkts: 40u32,
+        d_octets: 60_000u32,
+        first: 980_000u32,
+        last: 987_000u32,
+        src_port: 44000u16,
+        dst_port: 80u16,
+        flags_1: 0x05u8,
+        tcp_flags: 0x18u8,
+        protocol: 6u8,
+        tos: 4u8,
+        src_as: 0u16,
+        dst_as: 0u16,
+        src_mask: 24u8,
+        dst_mask: 24u8,
+        flags_2: 0x0003u16,
+        router_sc: Ipv4Addr.new(10u8, 1u8, 2u8, 254u8),
+    }
+    let f1: V7Flow = V7Flow {
+        src_addr: Ipv4Addr.new(198u8, 51u8, 100u8, 7u8),
+        dst_addr: Ipv4Addr.new(203u8, 0u8, 113u8, 9u8),
+        next_hop: Ipv4Addr.new(198u8, 51u8, 100u8, 1u8),
+        input: 4u16,
+        output: 8u16,
+        d_pkts: 10u32,
+        d_octets: 1200u32,
+        first: 981_000u32,
+        last: 986_500u32,
+        src_port: 12345u16,
+        dst_port: 53u16,
+        flags_1: 0x01u8,
+        tcp_flags: 0u8,
+        protocol: 17u8,
+        tos: 0u8,
+        src_as: 65100u16,
+        dst_as: 65200u16,
+        src_mask: 24u8,
+        dst_mask: 24u8,
+        flags_2: 0x0001u16,
+        router_sc: Ipv4Addr.new(198u8, 51u8, 100u8, 254u8),
+    }
+    V7Packet { header: hdr, flows: [f0, f1] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sum_v5_zero_alloc(wire: [u8]) -> (u64, u64) fails { NetflowError } {
+    let it: V5FlowIter = V5FlowIter.new(wire)?
+    let octets: u64 = 0u64
+    let pkts: u64 = 0u64
+    while true {
+        let .Some(f) = it.next() else { break }
+        octets += f.d_octets.to_u64()
+        pkts += f.d_pkts.to_u64()
+    }
+    (pkts, octets)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sum_v7_zero_alloc(wire: [u8]) -> (u64, u64, u32) fails { NetflowError } {
+    let it: V7FlowIter = V7FlowIter.new(wire)?
+    let octets: u64 = 0u64
+    let pkts: u64 = 0u64
+    let sc_xor: u32 = 0u32
+    while true {
+        let .Some(f) = it.next() else { break }
+        octets += f.d_octets.to_u64()
+        pkts += f.d_pkts.to_u64()
+        sc_xor = sc_xor ^ f.router_sc.to_u32()
+    }
+    (pkts, octets, sc_xor)
+}
+
+test "v5_encode_decode_roundtrip_and_sampling" {
+    let pkt: V5Packet = sample_v5_packet()
+    let wire: Vec<u8> = encode_v5(pkt)?
+    assert wire.len() == V5_HEADER_LEN + 2u64 * V5_RECORD_LEN
+
+    let decoded: V5Packet = parse_v5(wire.view_of())?
+    assert decoded == pkt
+    assert decoded.header.sampling_mode() == 1u8
+    assert decoded.header.sampling_rate() == 100u16
+    assert decoded.flows[0].src_addr == Ipv4Addr.new(10u8, 0u8, 1u8, 10u8)
+    assert decoded.flows[0].dst_port == 443u16
+    assert decoded.flows[1].protocol == 17u8
+
+    let reencoded: Vec<u8> = encode_v5(decoded)?
+    assert reencoded == wire
+}
+
+test "v5_flow_iter_zero_heap_allocs" {
+    let pkt: V5Packet = sample_v5_packet()
+    let wire: Vec<u8> = encode_v5(pkt)?
+    let (pkts, octets) = sum_v5_zero_alloc(wire.view_of())?
+    assert pkts == 17u64
+    assert octets == 21_548u64
+}
+
+test "v5_wire_vector_literal_parsing" {
+    // Minimal valid 1-flow NetFlow v5 packet (72 bytes)
+    let raw: Vec<u8> = [
+        0x00u8, 0x05u8, // version = 5
+        0x00u8, 0x01u8, // count = 1
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, // sys_uptime = 65536
+        0x65u8, 0x00u8, 0x00u8, 0x01u8, // unix_secs
+        0x00u8, 0x00u8, 0x03u8, 0xE8u8, // unix_nsecs = 1000
+        0x00u8, 0x00u8, 0x00u8, 0x07u8, // flow_sequence = 7
+        0x02u8, 0x03u8, // engine_type = 2, engine_id = 3
+        0x80u8, 0x0Au8, // sampling_interval: mode=2, rate=10
+        // Flow 0 (48 bytes)
+        0xC0u8, 0xA8u8, 0x00u8, 0x01u8, // src = 192.168.0.1
+        0x01u8, 0x01u8, 0x01u8, 0x01u8, // dst = 1.1.1.1
+        0xC0u8, 0xA8u8, 0x00u8, 0xFEu8, // next_hop = 192.168.0.254
+        0x00u8, 0x02u8, 0x00u8, 0x05u8, // input=2, output=5
+        0x00u8, 0x00u8, 0x00u8, 0x64u8, // d_pkts = 100
+        0x00u8, 0x00u8, 0x27u8, 0x10u8, // d_octets = 10000
+        0x00u8, 0x00u8, 0xF0u8, 0x00u8, // first
+        0x00u8, 0x00u8, 0xFFu8, 0x00u8, // last
+        0xC3u8, 0x50u8, 0x01u8, 0xBBu8, // src_port = 50000, dst_port = 443
+        0x00u8, 0x12u8, 0x06u8, 0x00u8, // pad1=0, tcp_flags=0x12 (SYN+ACK), proto=6 (TCP), tos=0
+        0xFBu8, 0xF0u8, 0x34u8, 0x17u8, // src_as=64496, dst_as=13335
+        0x18u8, 0x18u8, 0x00u8, 0x00u8, // src_mask=24, dst_mask=24, pad2=0
+    ]
+    let p: V5Packet = parse_v5(raw.view_of())?
+    assert p.header.sys_uptime == 65_536u32
+    assert p.header.flow_sequence == 7u32
+    assert p.header.sampling_mode() == 2u8
+    assert p.header.sampling_rate() == 10u16
+    assert p.flows.len() == 1u64
+    assert p.flows[0].src_addr == Ipv4Addr.new(192u8, 168u8, 0u8, 1u8)
+    assert p.flows[0].dst_addr == Ipv4Addr.new(1u8, 1u8, 1u8, 1u8)
+    assert p.flows[0].d_pkts == 100u32
+    assert p.flows[0].d_octets == 10_000u32
+    assert p.flows[0].src_port == 50_000u16
+    assert p.flows[0].dst_port == 443u16
+    assert p.flows[0].tcp_flags == 0x12u8
+    assert p.flows[0].protocol == 6u8
+    assert p.flows[0].src_as == 64_496u16
+    assert p.flows[0].dst_as == 13_335u16
+}
+
+test "v5_validation_errors" {
+    assert (try parse_v5([0u8, 5u8, 0u8, 1u8])) is .Err(.UnexpectedEof { .. })
+
+    let bad_ver: Vec<u8> = Vec.filled<u8>(72u64, 0u8)
+    bad_ver[1] = 6u8
+    bad_ver[3] = 1u8
+    assert (try parse_v5(bad_ver.view_of())) is .Err(.UnsupportedVersion { version: 6u16, .. })
+
+    let zero_cnt: Vec<u8> = Vec.filled<u8>(72u64, 0u8)
+    zero_cnt[1] = 5u8
+    assert (try parse_v5(zero_cnt.view_of())) is .Err(.InvalidFlowCount { count: 0u16, .. })
+
+    let big_cnt: Vec<u8> = Vec.filled<u8>(1600u64, 0u8)
+    big_cnt[1] = 5u8
+    big_cnt[3] = 31u8
+    assert (try parse_v5(big_cnt.view_of())) is .Err(.InvalidFlowCount { count: 31u16, .. })
+
+    let short_rec: Vec<u8> = Vec.filled<u8>(71u64, 0u8)
+    short_rec[1] = 5u8
+    short_rec[3] = 1u8
+    assert (try parse_v5(short_rec.view_of())) is .Err(.UnexpectedEof { .. })
+}
+
+test "v7_encode_decode_roundtrip_and_zero_alloc" {
+    let pkt: V7Packet = sample_v7_packet()
+    let wire: Vec<u8> = encode_v7(pkt)?
+    assert wire.len() == V7_HEADER_LEN + 2u64 * V7_RECORD_LEN
+
+    let decoded: V7Packet = parse_v7(wire.view_of())?
+    assert decoded == pkt
+    assert decoded.flows[0].flags_1 == 0x05u8
+    assert decoded.flows[0].flags_2 == 0x0003u16
+    assert decoded.flows[0].router_sc == Ipv4Addr.new(10u8, 1u8, 2u8, 254u8)
+
+    let (pkts, octets, sc_xor) = sum_v7_zero_alloc(wire.view_of())?
+    assert pkts == 50u64
+    assert octets == 61_200u64
+    assert sc_xor == (pkt.flows[0].router_sc.to_u32() ^ pkt.flows[1].router_sc.to_u32())
+
+    let reencoded: Vec<u8> = encode_v7(decoded)?
+    assert reencoded == wire
+}
+
+test "v7_validation_errors" {
+    let bad_cnt: Vec<u8> = Vec.filled<u8>(1600u64, 0u8)
+    bad_cnt[1] = 7u8
+    bad_cnt[3] = 29u8
+    assert (try parse_v7(bad_cnt.view_of())) is .Err(.InvalidFlowCount { count: 29u16, .. })
+
+    let short_rec: Vec<u8> = Vec.filled<u8>(75u64, 0u8)
+    short_rec[1] = 7u8
+    short_rec[3] = 1u8
+    assert (try parse_v7(short_rec.view_of())) is .Err(.UnexpectedEof { .. })
+}
+
+test "v5_max_30_flows_and_v7_max_28_flows_boundary" {
+    let flows5: Vec<V5Flow> = Vec.with_capacity<V5Flow>(30u64)
+    let base5: V5Flow = sample_v5_packet().flows[0]
+    for i in 0u16..30u16 {
+        let f: V5Flow = V5Flow { src_port: 1000u16 + i, ..base5 }
+        flows5.push(f)
+    }
+    let p5: V5Packet = V5Packet {
+        header: V5Header { count: 30u16, ..sample_v5_packet().header },
+        flows: flows5,
+    }
+    let w5: Vec<u8> = encode_v5(p5)?
+    assert w5.len() == 24u64 + 30u64 * 48u64
+    let d5: V5Packet = parse_v5(w5.view_of())?
+    assert d5 == p5
+
+    let flows7: Vec<V7Flow> = Vec.with_capacity<V7Flow>(28u64)
+    let base7: V7Flow = sample_v7_packet().flows[0]
+    for i in 0u16..28u16 {
+        let f: V7Flow = V7Flow { src_port: 2000u16 + i, ..base7 }
+        flows7.push(f)
+    }
+    let p7: V7Packet = V7Packet {
+        header: V7Header { count: 28u16, ..sample_v7_packet().header },
+        flows: flows7,
+    }
+    let w7: Vec<u8> = encode_v7(p7)?
+    assert w7.len() == 24u64 + 28u64 * 52u64
+    let d7: V7Packet = parse_v7(w7.view_of())?
+    assert d7 == p7
+}
+
+test "v5_and_v7_encode_rejects_empty_flow_list" {
+    let empty5: V5Packet = V5Packet { header: sample_v5_packet().header, flows: [] }
+    assert (try encode_v5(empty5)) is .Err(.InvalidFlowCount { count: 0u16, .. })
+
+    let empty7: V7Packet = V7Packet { header: sample_v7_packet().header, flows: [] }
+    assert (try encode_v7(empty7)) is .Err(.InvalidFlowCount { count: 0u16, .. })
+}
