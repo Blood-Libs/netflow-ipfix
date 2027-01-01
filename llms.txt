@@ -1,0 +1,28 @@
+# netflow-ipfix (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Cisco NetFlow v5/v7/v9 (RFC 3954) & IPFIX (RFC 7011) binary wire codec with zero-alloc iterators, 86 IANA IEs, Enterprise/varlen fields & O(1) template cache
+
+- Version: v0.1.0
+- Package name: netflow_ipfix
+- Install: `blood pkg add github:Blood-Libs/netflow-ipfix@v0.1.0 --name netflow_ipfix`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/netflow-ipfix
+- Docs: https://blood-libs.github.io/netflow-ipfix/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.084 ms vs Rust 0.402 ms (4.77x Rust/Blood)
+- WASM32: Blood 0.090 ms vs Rust 0.542 ms
+- Native ELF: Blood 189.7 KiB vs Rust 464.9 KiB (-59%)
+- Peak RSS: Blood 1900 KiB vs Rust 2276 KiB (-17%)
+
+## Modules (7 source files, 5314 LOC, 26 pub fn)
+- `error.blood` (378 LOC, 0 pub fn, 28 pub types)
+- `fields.blood` (692 LOC, 4 pub fn, 4 pub types)
+- `ipfix.blood` (1105 LOC, 8 pub fn, 11 pub types)
+- `parser.blood` (162 LOC, 2 pub fn, 2 pub types)
+- `v5.blood` (239 LOC, 3 pub fn, 4 pub types)
+- `v7.blood` (224 LOC, 3 pub fn, 4 pub types)
+- `v9.blood` (983 LOC, 6 pub fn, 15 pub types)
