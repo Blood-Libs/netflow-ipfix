@@ -1,8 +1,18 @@
 # netflow_ipfix
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/netflow-ipfix@v0.1.0 --name netflow_ipfix` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/netflow-ipfix/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/netflow-ipfix/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/netflow-ipfix@v0.1.0 --name netflow_ipfix`
+> **Docs & Benchmarks:** [blood-libs.github.io/netflow-ipfix/](https://blood-libs.github.io/netflow-ipfix/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Core, Math & Systems
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.084 ms | 0.402 ms | **Blood 4.77× faster** |
+| WASM32 `Oz` gz | 13.1 KiB | 55.0 KiB | -76% |
+| Native ELF / RSS | 189.7 KiB / 1900 KiB | 464.9 KiB / 2276 KiB | -59% ELF |
+| LLVM Tests | 31/31 passed (1.22s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) binary parser, stateful template cache, zero-allocation streaming iterator, and encoder for **Cisco NetFlow v5**, **NetFlow v7**, **NetFlow v9 (RFC 3954)**, and **IPFIX (RFC 7011)**.
 
